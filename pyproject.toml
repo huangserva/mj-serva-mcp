@@ -1,7 +1,7 @@
 [project]
 name = "mj-serva-mcp"
 version = "1.0.0"
-description = "Safe macOS Accessibility MCP server for a single private Midjourney folder in Chromium browsers"
+description = "Safe macOS Accessibility MCP server for a single private Midjourney folder in Safari and Chromium browsers"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

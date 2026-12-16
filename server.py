@@ -1,4 +1,4 @@
-"""Local macOS stdio MCP server for one private Midjourney folder in a Chromium browser."""
+"""Local macOS stdio MCP server for one private Midjourney folder in Safari or Chromium browsers."""
 
 from dataclasses import dataclass
 import fcntl
@@ -31,6 +31,8 @@ BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 KNOWN_BROWSERS: dict[str, str] = {
     "comet": "ai.perplexity.comet",
+    "safari": "com.apple.Safari",
+    "safari technology preview": "com.apple.SafariTechnologyPreview",
     "google chrome": "com.google.Chrome",
     "chrome": "com.google.Chrome",
     "arc": "company.thebrowser.Browser",
@@ -41,6 +43,19 @@ KNOWN_BROWSERS: dict[str, str] = {
     "chromium": "org.chromium.Chromium",
     "vivaldi": "com.vivaldi.Vivaldi",
 }
+
+SAFARI_BUNDLE_IDS: frozenset[str] = frozenset(
+    {
+        "com.apple.safari",
+        "com.apple.safaritechnologypreview",
+    }
+)
+SAFARI_APP_NAMES: frozenset[str] = frozenset(
+    {
+        "safari",
+        "safari technology preview",
+    }
+)
 
 
 class ConfigError(ValueError):
@@ -61,6 +76,16 @@ class Config:
     @property
     def folder_url(self) -> str:
         return f"https://www.midjourney.com/folders/{self.folder_id}"
+
+    @property
+    def is_safari(self) -> bool:
+        if self.browser_bundle_id:
+            return self.browser_bundle_id.lower() in SAFARI_BUNDLE_IDS
+        return self.browser_app.lower() in SAFARI_APP_NAMES
+
+    @property
+    def browser_engine(self) -> str:
+        return "safari" if self.is_safari else "chromium"
 
 
 _CONFIG: Config | None = None
@@ -208,7 +233,7 @@ def a(e, key):
 
 
 def walk(e, depth=0):
-    if not e or depth > 28:
+    if not e or depth > 36:
         return
     yield e
     for c in a(e, "Children") or []:
@@ -219,12 +244,265 @@ def role(e):
     return a(e, "Role")
 
 
+_TEXT_FALLBACK_ROLES: frozenset[str] = frozenset(
+    {"AXLink", "AXHeading", "AXButton", "AXPopUpButton"}
+)
+_NO_SPACE_AFTER = ("“", '"', "'", "(", "[")
+_NO_SPACE_BEFORE = ("”", ",", ".", ";", ":", ")", "]", "!", "?")
+
+
+def _join_text_chunks(chunks: list[str]) -> str:
+    out = ""
+    for raw in chunks:
+        if not isinstance(raw, str):
+            continue
+        part = " ".join(raw.split())
+        if not part:
+            continue
+        if not out:
+            out = part
+        elif out.endswith(_NO_SPACE_AFTER) or part.startswith(_NO_SPACE_BEFORE):
+            out += part
+        else:
+            out += " " + part
+    return out
+
+
+def _collect_static_texts(e, depth=0) -> list[str]:
+    if not e or depth > 8:
+        return []
+    if role(e) == "AXStaticText":
+        val = a(e, "Value")
+        return [str(val)] if val is not None else []
+    texts: list[str] = []
+    for child in a(e, "Children") or []:
+        texts.extend(_collect_static_texts(child, depth + 1))
+    return texts
+
+
 def title(e):
-    return a(e, "Title") or a(e, "Description") or ""
+    direct = a(e, "Title") or a(e, "Description")
+    if direct:
+        return str(direct)
+    kind = role(e)
+    if kind == "AXTextArea":
+        label_el = a(e, "TitleUIElement")
+        if label_el is not None:
+            return str(a(label_el, "Value") or a(label_el, "Title") or "")
+        return ""
+    if kind == "AXPopUpButton":
+        val = a(e, "Value")
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())
+    if kind in _TEXT_FALLBACK_ROLES:
+        return _join_text_chunks(_collect_static_texts(e))
+    return ""
+
+
+def _stringify_url(val) -> str:
+    if not val:
+        return ""
+    abs_fn = getattr(val, "absoluteString", None)
+    if callable(abs_fn):
+        val = abs_fn()
+    return str(val or "")
 
 
 def url(e):
-    return str(a(e, "URL") or "")
+    return _stringify_url(a(e, "URL"))
+
+
+def _applescript_target(cfg: Config) -> str:
+    if not BROWSER_APP_RE.fullmatch(cfg.browser_app):
+        raise ValueError("Invalid browser_app")
+    if cfg.browser_bundle_id:
+        if not BUNDLE_ID_RE.fullmatch(cfg.browser_bundle_id):
+            raise ValueError("Invalid browser_bundle_id")
+        return f'application id "{cfg.browser_bundle_id}"'
+    return f'application "{cfg.browser_app}"'
+
+
+def build_get_url_applescript(cfg: Config) -> str:
+    target = _applescript_target(cfg)
+    if cfg.is_safari:
+        return f"""tell {target}
+set targetWindow to missing value
+repeat with w in windows
+try
+if (exists document of w) and (exists current tab of w) then
+set targetWindow to w
+exit repeat
+end if
+end try
+end repeat
+if targetWindow is missing value then error "Open {cfg.browser_app}"
+return URL of current tab of targetWindow
+end tell"""
+    return f"""tell {target}
+if (count of windows) is 0 then error "Open {cfg.browser_app}"
+return URL of active tab of front window
+end tell"""
+
+
+def build_get_tab_identity_applescript(cfg: Config) -> str:
+    target = _applescript_target(cfg)
+    if not cfg.is_safari:
+        raise ValueError("Tab identity AppleScript is Safari-only")
+    return f"""tell {target}
+set docWindows to {{}}
+repeat with w in windows
+try
+if (exists document of w) and (exists current tab of w) then
+set end of docWindows to w
+end if
+end try
+end repeat
+if (count of docWindows) is 0 then error "Open {cfg.browser_app}"
+set targetWindow to item 1 of docWindows
+set winName to name of targetWindow
+set tabName to name of current tab of targetWindow
+set tabURL to URL of current tab of targetWindow
+set sep to character id 31
+return ((count of docWindows) as text) & sep & winName & sep & tabName & sep & tabURL
+end tell"""
+
+
+def build_open_tab_applescript(cfg: Config) -> str:
+    target = _applescript_target(cfg)
+    if cfg.is_safari:
+        return f"""on run args
+tell {target}
+set targetWindow to missing value
+repeat with w in windows
+try
+if (exists document of w) and (exists current tab of w) then
+set targetWindow to w
+exit repeat
+end if
+end try
+end repeat
+if targetWindow is missing value then
+make new document with properties {{URL:item 1 of args}}
+else
+tell targetWindow
+set current tab to (make new tab with properties {{URL:item 1 of args}})
+end tell
+end if
+end tell
+end run"""
+    return f"""on run args
+tell {target}
+if (count of windows) is 0 then error "Open {cfg.browser_app}"
+tell front window
+set newPage to make new tab with properties {{URL:item 1 of args}}
+set active tab index to count of tabs
+end tell
+end tell
+end run"""
+
+
+def get_current_tab_url(cfg: Config | None = None) -> str:
+    active_cfg = get_config() if cfg is None else cfg
+    src = build_get_url_applescript(active_cfg)
+    r = subprocess.run(
+        ["/usr/bin/osascript", "-e", src],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    if r.returncode:
+        raise RuntimeError(r.stderr[:280])
+    return r.stdout.strip()
+
+
+def get_current_tab_identity(cfg: Config | None = None) -> tuple[int, str, str, str]:
+    active_cfg = get_config() if cfg is None else cfg
+    src = build_get_tab_identity_applescript(active_cfg)
+    r = subprocess.run(
+        ["/usr/bin/osascript", "-e", src],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    if r.returncode:
+        raise RuntimeError(r.stderr[:280])
+    raw = r.stdout.rstrip("\r\n")
+    parts = raw.split("\x1f")
+    if len(parts) != 4:
+        raise RuntimeError("Malformed Safari tab identity response")
+    try:
+        doc_count = int(parts[0].strip())
+    except ValueError as exc:
+        raise RuntimeError("Invalid Safari window count") from exc
+    return doc_count, parts[1].strip(), parts[2].strip(), parts[3].strip()
+
+
+def _enclosing_window(e):
+    cur = a(e, "Parent")
+    for _ in range(28):
+        if cur is None:
+            return None
+        if role(cur) == "AXWindow":
+            return cur
+        cur = a(cur, "Parent")
+    return None
+
+
+def _can_use_safari_applescript_url_fallback(web) -> tuple[bool, object]:
+    win = _enclosing_window(web)
+    if win is None or a(win, "Subrole") != "AXStandardWindow":
+        return False, None
+    win_app = a(win, "Parent")
+    if win_app is None or role(win_app) != "AXApplication":
+        return False, None
+    focused = a(win_app, "FocusedWindow")
+    main_win = a(win_app, "MainWindow")
+    if focused is not None:
+        if focused != win:
+            return False, None
+    elif main_win != win:
+        return False, None
+    std_wins = [
+        w
+        for w in (a(win_app, "Windows") or [])
+        if role(w) == "AXWindow" and a(w, "Subrole") == "AXStandardWindow"
+    ]
+    if len(std_wins) > 1 or (std_wins and std_wins[0] != win):
+        return False, None
+    non_ext = [w for w in _iter_web_areas(win) if not _is_extension_web_area(w)]
+    if len(non_ext) != 1 or non_ext[0] != web:
+        return False, None
+    return True, win
+
+
+def page_url(web) -> str:
+    current = url(web)
+    if current:
+        return current
+    cfg = get_config()
+    if cfg.is_safari:
+        doc = _stringify_url(a(web, "Document"))
+        if doc:
+            return doc
+        ok, win = _can_use_safari_applescript_url_fallback(web)
+        if not ok or win is None:
+            return ""
+        ax_win_title = str(a(win, "Title") or "").strip()
+        if not ax_win_title:
+            return ""
+        try:
+            doc_count, win_name, tab_name, tab_url = get_current_tab_identity(cfg)
+        except (RuntimeError, subprocess.SubprocessError, OSError):
+            return ""
+        if doc_count != 1 or not win_name or ax_win_title != win_name:
+            return ""
+        ax_web_title = str(a(web, "Title") or "").strip()
+        if ax_web_title and tab_name and ax_web_title != tab_name:
+            return ""
+        return tab_url
+    return ""
 
 
 def window():
@@ -246,7 +524,29 @@ def window():
     if len(apps) != 1:
         raise ValueError(f"{cfg.browser_app} unavailable")
     app = AX.AXUIElementCreateApplication(apps[0].processIdentifier())
-    w = a(app, "FocusedWindow") or a(app, "MainWindow")
+    focused = a(app, "FocusedWindow")
+    main_win = a(app, "MainWindow")
+    if cfg.is_safari:
+        candidates = [w for w in (focused, main_win) if w is not None]
+        w = next(
+            (win for win in candidates if a(win, "Subrole") in (None, "AXStandardWindow")),
+            None,
+        )
+        if not w:
+            wins = a(app, "Windows") or []
+            w = next(
+                (
+                    win
+                    for win in wins
+                    if role(win) == "AXWindow"
+                    and a(win, "Subrole") == "AXStandardWindow"
+                ),
+                None,
+            ) or next((win for win in wins if role(win) == "AXWindow"), None)
+        if not w:
+            w = focused or main_win
+    else:
+        w = focused or main_win
     if not w:
         raise ValueError("No window")
     return w
@@ -264,10 +564,73 @@ def press(e):
         raise ValueError("No AXPress")
 
 
+def _iter_web_areas(e, depth=0):
+    if not e or depth > 24:
+        return
+    if role(e) == "AXWebArea":
+        yield e
+        return
+    for c in a(e, "Children") or []:
+        yield from _iter_web_areas(c, depth + 1)
+
+
+_NON_WEB_URL_PREFIXES = (
+    "safari-web-extension://",
+    "safari-extension://",
+    "chrome-extension://",
+    "webkit-masked-url://",
+    "favorites://",
+    "bookmarks://",
+    "history://",
+    "topsites://",
+)
+
+
+def _ax_web_area_url(web) -> str:
+    return url(web) or _stringify_url(a(web, "Document"))
+
+
+def _is_extension_web_area(web) -> bool:
+    return _ax_web_area_url(web).lower().startswith(_NON_WEB_URL_PREFIXES)
+
+
+def _select_web_area(candidates, cfg: Config):
+    filtered = [web for web in candidates if not _is_extension_web_area(web)]
+    if not filtered:
+        return None
+    if len(filtered) == 1:
+        return filtered[0]
+    exact = [web for web in filtered if _ax_web_area_url(web) == cfg.folder_url]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    mj_pages = [
+        web
+        for web in filtered
+        if _ax_web_area_url(web).startswith("https://www.midjourney.com/")
+    ]
+    if len(mj_pages) == 1:
+        return mj_pages[0]
+    if len(mj_pages) > 1:
+        return None
+    http_pages = [
+        web
+        for web in filtered
+        if _ax_web_area_url(web).startswith(("https://", "http://"))
+    ]
+    if len(http_pages) == 1:
+        return http_pages[0]
+    return None
+
+
 def page():
     cfg = get_config()
     w = window()
-    web = next((e for e in walk(w) if role(e) == "AXWebArea"), None)
+    if cfg.is_safari:
+        web = _select_web_area(list(_iter_web_areas(w)), cfg)
+    else:
+        web = next((e for e in walk(w) if role(e) == "AXWebArea"), None)
     if web is None:
         raise ValueError(f"No active {cfg.browser_app} web page")
     return web
@@ -276,7 +639,7 @@ def page():
 def view():
     cfg = get_config()
     web = page()
-    if url(web) != cfg.folder_url:
+    if page_url(web) != cfg.folder_url:
         raise ValueError(f"Please open {cfg.folder_url} in {cfg.browser_app}")
     return web
 
@@ -299,6 +662,174 @@ def _matches_folder_link(label: str, folder_name: str) -> bool:
         or label.startswith(folder_name + ",")
         or label.startswith(folder_name + " ")
     )
+
+
+_SHARE_MODAL_ALLOWED_BUTTONS: frozenset[str] = frozenset(
+    {"copy link", "copy", "invite", "send invite", "done"}
+)
+_SHARE_MODAL_ALLOWED_STATIC_TEXTS: frozenset[str] = frozenset(
+    {"people with access", "who has access", "general access", "members"}
+)
+_SHARE_MODAL_FORBIDDEN_ROLES: frozenset[str] = frozenset(
+    {
+        "AXPopUpButton",
+        "AXComboBox",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXHeading",
+        "AXLink",
+        "AXTable",
+        "AXRow",
+        "AXOutline",
+        "AXCheckBox",
+        "AXRadioButton",
+    }
+)
+_OWNER_SUBTREE_FORBIDDEN_ROLES: frozenset[str] = frozenset(
+    {
+        "AXHeading",
+        "AXButton",
+        "AXPopUpButton",
+        "AXComboBox",
+        "AXMenuButton",
+        "AXLink",
+        "AXTextField",
+    }
+)
+
+
+def _static_text_values(e, *, normalize: bool = False) -> list:
+    if not normalize:
+        return [a(n, "Value") for n in walk(e) if role(n) == "AXStaticText"]
+    out = []
+    for n in walk(e):
+        if role(n) == "AXStaticText":
+            val = a(n, "Value")
+            if val is not None:
+                stripped = str(val).strip()
+                if stripped:
+                    out.append(stripped)
+    return out
+
+
+def _find_share_modal_container(shown, cfg: Config):
+    heading_title = f"Share “{cfg.folder_name}”"
+    headings = [
+        e for e in shown if role(e) == "AXHeading" and title(e) == heading_title
+    ]
+    if len(headings) != 1:
+        return None
+    cur = a(headings[0], "Parent")
+    minimal = None
+    dialog = None
+    for _ in range(16):
+        if cur is None or role(cur) in ("AXWebArea", "AXWindow"):
+            break
+        sub = list(walk(cur))
+        has_access = any(
+            role(n) == "AXButton" and title(n).startswith("GENERAL ACCESS ")
+            for n in sub
+        )
+        has_close = any(role(n) == "AXButton" and title(n) == "Close" for n in sub)
+        if has_access and has_close:
+            if minimal is None:
+                minimal = cur
+            if role(cur) in ("AXDialog", "AXSheet") or (
+                a(cur, "Subrole") == "AXApplicationDialog"
+            ):
+                dialog = cur
+        cur = a(cur, "Parent")
+    return dialog if dialog is not None else minimal
+
+
+def _safari_verify_modal_without_list(modal, cfg: Config) -> bool:
+    expected = [cfg.owner, "you", "Owner"]
+    modal_nodes = list(walk(modal))
+    heading_title = f"Share “{cfg.folder_name}”"
+    headings = [
+        n for n in modal_nodes if role(n) == "AXHeading" and title(n) == heading_title
+    ]
+    access_btns = [
+        n
+        for n in modal_nodes
+        if role(n) == "AXButton" and title(n).startswith("GENERAL ACCESS Private ")
+    ]
+    close_btns = [n for n in modal_nodes if role(n) == "AXButton" and title(n) == "Close"]
+    if len(headings) != 1 or len(access_btns) != 1 or len(close_btns) != 1:
+        return False
+
+    allowed_chrome: set = set()
+    for anchor in (headings[0], access_btns[0], close_btns[0]):
+        allowed_chrome.update(walk(anchor))
+    for n in modal_nodes:
+        if n in allowed_chrome:
+            continue
+        if (
+            role(n) == "AXButton"
+            and not _is_popup_button(n, cfg)
+            and title(n).strip().lower() in _SHARE_MODAL_ALLOWED_BUTTONS
+        ):
+            allowed_chrome.update(walk(n))
+
+    owner_candidates = []
+    for n in modal_nodes:
+        if n in allowed_chrome or role(n) != "AXGroup":
+            continue
+        if _static_text_values(n, normalize=True) != expected:
+            continue
+        sub = list(walk(n))
+        if any(
+            role(x) in _OWNER_SUBTREE_FORBIDDEN_ROLES or _is_popup_button(x, cfg)
+            for x in sub
+        ):
+            continue
+        owner_candidates.append(n)
+    if not owner_candidates:
+        return False
+
+    candidate_set = set(owner_candidates)
+    outermost = [
+        n for n in owner_candidates if a(n, "Parent") not in candidate_set
+    ]
+    if len(outermost) != 1:
+        return False
+
+    accounted = allowed_chrome | set(walk(outermost[0]))
+    for n in modal_nodes:
+        if n in accounted:
+            continue
+        n_role = role(n)
+        if n_role in _SHARE_MODAL_FORBIDDEN_ROLES or _is_popup_button(n, cfg):
+            return False
+        if n_role == "AXButton":
+            return False
+        if n_role == "AXStaticText":
+            val = str(a(n, "Value") or "").strip().lower()
+            if val and val not in _SHARE_MODAL_ALLOWED_STATIC_TEXTS:
+                return False
+    return True
+
+
+def _has_sole_owner_member_list(shown, cfg: Config) -> bool:
+    expected = [cfg.owner, "you", "Owner"]
+    if not cfg.is_safari:
+        lists = [e for e in shown if role(e) == "AXList"]
+        return any(_static_text_values(e) == expected for e in lists)
+
+    modal = _find_share_modal_container(shown, cfg)
+    if modal is None:
+        return False
+    modal_lists = [e for e in walk(modal) if role(e) == "AXList"]
+    if modal_lists:
+        return (
+            len(modal_lists) == 1
+            and _static_text_values(modal_lists[0], normalize=True) == expected
+        )
+    # WebKit removes the implicit AXList role from <ul> elements with CSS
+    # `list-style: none` unless role="list" is explicitly present. Verify the
+    # entire Share modal container strictly by allowlist so any extra member,
+    # dropdown, heading, button, or unrecognized text fails closed.
+    return _safari_verify_modal_without_list(modal, cfg)
 
 
 def auth():
@@ -324,12 +855,7 @@ def auth():
 
     shown = wait_for(panel)
     try:
-        verified = False
-        for e in shown:
-            if role(e) == "AXList":
-                labels = [a(n, "Value") for n in walk(e) if role(n) == "AXStaticText"]
-                if labels == [cfg.owner, "you", "Owner"]:
-                    verified = True
+        verified = _has_sole_owner_member_list(shown, cfg)
         if not verified or not any(
             role(e) == "AXButton" and title(e).startswith("GENERAL ACCESS Private ")
             for e in shown
@@ -345,19 +871,7 @@ def auth():
 
 def fresh():
     cfg = get_config()
-    if cfg.browser_bundle_id:
-        target = f'application id "{cfg.browser_bundle_id}"'
-    else:
-        target = f'application "{cfg.browser_app}"'
-    src = f"""on run args
-tell {target}
-if (count of windows) is 0 then error "Open {cfg.browser_app}"
-tell front window
-set newPage to make new tab with properties {{URL:item 1 of args}}
-set active tab index to count of tabs
-end tell
-end tell
-end run"""
+    src = build_open_tab_applescript(cfg)
     r = subprocess.run(
         ["/usr/bin/osascript", "-e", src, cfg.folder_url],
         text=True,
@@ -420,6 +934,7 @@ def status(open_folder: bool = False) -> dict:
         "folder": cfg.folder_url,
         "folder_name": cfg.folder_name,
         "browser": cfg.browser_app,
+        "browser_engine": cfg.browser_engine,
         "jobs": list(jobs(nodes)),
         "options": values,
         "prompt_empty": draft == "",
@@ -430,7 +945,7 @@ def status(open_folder: bool = False) -> dict:
 def detail(job, i):
     cfg = get_config()
     web = page()
-    current = urlsplit(url(web))
+    current = urlsplit(page_url(web))
     if (
         current.scheme != "https"
         or current.netloc != "www.midjourney.com"
@@ -440,7 +955,9 @@ def detail(job, i):
         return None
     nodes = list(walk(web))
     if not any(
-        role(e) == "AXLink" and title(e) == cfg.folder_name and url(e) == cfg.folder_url
+        role(e) == "AXLink"
+        and _matches_folder_link(title(e), cfg.folder_name)
+        and url(e) == cfg.folder_url
         for e in nodes
     ):
         return None
@@ -463,6 +980,17 @@ def pnginfo(p):
     }
 
 
+def _download_name_re(owner: str, job: str, index: int) -> re.Pattern[str]:
+    return re.compile(
+        re.escape(owner)
+        + r"_.*_"
+        + re.escape(job)
+        + "_"
+        + str(index)
+        + r"(?: \(\d+\)|-\d+)?\.png"
+    )
+
+
 def get_image(job, i, refresh=False):
     cfg = get_config()
     nodes = list(walk(view()))
@@ -478,14 +1006,7 @@ def get_image(job, i, refresh=False):
         onscreen = wait_for(lambda: detail(job, i), 15)
         start = time.time() - 1
         press(one(onscreen, "AXButton", "Download image"))
-        name_re = re.compile(
-            re.escape(cfg.owner)
-            + r"_.*_"
-            + re.escape(job)
-            + "_"
-            + str(i)
-            + r"(?: \(\d+\))?\.png"
-        )
+        name_re = _download_name_re(cfg.owner, job, i)
 
         def newfile():
             paths = cfg.browser_downloads_dir.glob(f"*_{job}_{i}*.png")
@@ -515,7 +1036,7 @@ def get_image(job, i, refresh=False):
         same = detail(job, i)
         if same:
             press(one(same, "AXButton", "Close"))
-            wait_for(lambda: url(page()) == cfg.folder_url)
+            wait_for(lambda: page_url(page()) == cfg.folder_url)
             time.sleep(0.4)
 
 
@@ -541,8 +1062,42 @@ def download(job: str, index: int = 0) -> dict:
     }
 
 
+def _is_popup_button(e, cfg: Config) -> bool:
+    kind = role(e)
+    if kind == "AXPopUpButton":
+        return True
+    if cfg.is_safari and kind == "AXButton":
+        has_popup = a(e, "HasPopup")
+        if isinstance(has_popup, (bool, int)) and bool(has_popup):
+            return True
+        if isinstance(has_popup, str) and has_popup.strip().lower() not in (
+            "",
+            "false",
+            "0",
+        ):
+            return True
+        popup_val = a(e, "PopupValue")
+        if isinstance(popup_val, str) and popup_val.strip().lower() not in (
+            "",
+            "false",
+        ):
+            return True
+    return False
+
+
+def _one_option(nodes, label):
+    cfg = get_config()
+    if not cfg.is_safari:
+        return one(nodes, "AXPopUpButton", label)
+    xs = [e for e in nodes if _is_popup_button(e, cfg) and title(e) == label]
+    if len(xs) != 1:
+        raise ValueError(f"{label} count={len(xs)}")
+    return xs[0]
+
+
 def opts(nodes):
-    return [title(e) for e in nodes if role(e) == "AXPopUpButton"]
+    cfg = get_config()
+    return [title(e) for e in nodes if _is_popup_button(e, cfg)]
 
 
 def set_prompt(el, s):
@@ -788,7 +1343,7 @@ def imagine(
             raise ValueError(
                 "Could not verify image mode, Raw, aspect, Relax and clean input"
             )
-        upto = now.index(one(now, "AXPopUpButton", "Image · " + effective_aspect))
+        upto = now.index(_one_option(now, "Image · " + effective_aspect))
         send = one(now[now.index(field) + 1 : upto], "AXButton", "")
         if not a(send, "Enabled") or "group-button" not in (
             a(send, "DOMClassList") or []
@@ -819,7 +1374,7 @@ def imagine(
             raise ValueError("A pending task needs poll before a new submission")
         if (
             a(field, "Value") != line
-            or url(view()) != cfg.folder_url
+            or page_url(view()) != cfg.folder_url
             or not a(field, "Focused")
         ):
             raise ValueError(f"{cfg.browser_app} prompt changed or focus lost")
@@ -831,7 +1386,11 @@ def imagine(
         time.sleep(1.4)
         return dict(observe(rec), submitted=True)
     finally:
-        if not armed and a(field, "Value") == line and url(page()) == cfg.folder_url:
+        if (
+            not armed
+            and a(field, "Value") == line
+            and page_url(page()) == cfg.folder_url
+        ):
             set_prompt(field, "")
 
 
@@ -856,6 +1415,48 @@ def norm_prefix(s):
     return " ".join(s.replace("：", ":").split())
 
 
+def _job_card_nodes(link_el, ident: str, cfg: Config):
+    parent = link_el
+    for _ in range(3):
+        nxt = a(parent, "Parent")
+        if cfg.is_safari and (nxt is None or role(nxt) in ("AXWebArea", "AXWindow")):
+            break
+        parent = nxt
+    group = list(walk(parent))
+    if not cfg.is_safari:
+        return group
+    if parent is None or role(parent) in ("AXWebArea", "AXWindow"):
+        return group
+
+    def _has_card_signal(ns):
+        return any(
+            role(e) == "AXButton" and title(e) == "Rerun" for e in ns
+        ) or any(
+            role(e) == "AXStaticText"
+            and re.search(
+                r"^(Starting|Submitting|Generating|Queued|Waiting|[0-9]+%)",
+                str(a(e, "Value") or ""),
+            )
+            for e in ns
+        )
+
+    if _has_card_signal(group):
+        return group
+    cur = parent
+    for _ in range(3):
+        nxt = a(cur, "Parent")
+        if nxt is None or role(nxt) in ("AXWebArea", "AXWindow"):
+            break
+        cand = list(walk(nxt))
+        if any(j != ident for j in jobs(cand)):
+            break
+        cur = nxt
+        group = cand
+        if _has_card_signal(group):
+            break
+    return group
+
+
 def observe(rec):
     cfg = get_config()
     nodes = list(walk(view()))
@@ -875,10 +1476,7 @@ def observe(rec):
     ]
     if len(matching) == 1:
         ident = matching[0]
-        parent = found[ident][0]
-        for _ in range(3):
-            parent = a(parent, "Parent")
-        group = list(walk(parent))
+        group = _job_card_nodes(found[ident][0], ident, cfg)
         notices = [
             str(a(e, "Value"))
             for e in group
@@ -960,15 +1558,19 @@ def restore(request_id: str, index: int = 1) -> dict:
     web = page()
     if index not in (1, 2, 3, 4):
         raise ValueError("Index must be 1..4")
-    if not url(web).startswith(
-        f"https://www.midjourney.com/jobs/{job}?index={index - 1}&"
+    current = urlsplit(page_url(web))
+    if (
+        current.scheme != "https"
+        or current.netloc != "www.midjourney.com"
+        or current.path != f"/jobs/{job}"
+        or parse_qs(current.query).get("index") != [str(index - 1)]
     ):
         raise ValueError("Unexpected detail")
     nodes = list(walk(web))
     if not any(role(e) == "AXLink" and url(e) == cfg.folder_url for e in nodes):
         raise ValueError("Wrong folder")
     press(one(nodes, "AXButton", "Close"))
-    wait_for(lambda: url(page()) == cfg.folder_url)
+    wait_for(lambda: page_url(page()) == cfg.folder_url)
     time.sleep(0.4)
     nodes = auth()
     return {"restored": job in jobs(nodes), "folder": cfg.folder_url}

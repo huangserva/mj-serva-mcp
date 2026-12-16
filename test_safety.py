@@ -705,5 +705,1289 @@ class Safety(unittest.TestCase):
             self.assertEqual(mj.observe(mismatch)["status"], "pending")
 
 
+class _FakeNode:
+    """Minimal hashable AX node mock with parent/children wiring."""
+
+    def __init__(self, role: str, children=None, **attrs):
+        self.attrs = {"Role": role, **attrs}
+        self.children = list(children or [])
+        self.attrs["Children"] = self.children
+        self.attrs.setdefault("Parent", None)
+        for child in self.children:
+            child.attrs["Parent"] = self
+
+
+class _FakeNSURL:
+    def __init__(self, value: str):
+        self._value = value
+
+    def absoluteString(self) -> str:
+        return self._value
+
+
+def _fake_a(node, key):
+    if isinstance(node, _FakeNode):
+        return node.attrs.get(key)
+    return None
+
+
+def make_safari_config(
+    base: Path,
+    browser_app: str = "Safari",
+    browser_bundle_id: str | None = "com.apple.Safari",
+) -> mj.Config:
+    return mj.Config(
+        folder_id=TEST_FOLDER_ID,
+        folder_name=TEST_FOLDER_NAME,
+        owner=TEST_OWNER,
+        browser_app=browser_app,
+        browser_bundle_id=browser_bundle_id,
+        output_dir=base / "downloads",
+        state_dir=base / ".state",
+        browser_downloads_dir=base / "browser-downloads",
+    )
+
+
+class SafariSupport(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.base = Path(self._td.name)
+        self.cfg = make_safari_config(self.base)
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        mj.set_config(self.cfg)
+
+    def tearDown(self):
+        mj.set_config(None)
+        self._td.cleanup()
+
+    def test_safari_browser_registry_and_engine_classification(self):
+        base_env = {
+            "MJ_FOLDER_ID": TEST_FOLDER_ID,
+            "MJ_FOLDER_NAME": TEST_FOLDER_NAME,
+            "MJ_OWNER": TEST_OWNER,
+        }
+        for app_name, expected_bundle in (
+            ("Safari", "com.apple.Safari"),
+            ("safari", "com.apple.Safari"),
+            ("Safari Technology Preview", "com.apple.SafariTechnologyPreview"),
+        ):
+            with self.subTest(app=app_name):
+                cfg = mj.load_config(
+                    env={**base_env, "MJ_BROWSER_APP": app_name}, root=self.base
+                )
+                self.assertEqual(cfg.browser_bundle_id, expected_bundle)
+                self.assertTrue(cfg.is_safari)
+                self.assertEqual(cfg.browser_engine, "safari")
+
+        custom_safari = mj.load_config(
+            env={
+                **base_env,
+                "MJ_BROWSER_APP": "CustomBrowser",
+                "MJ_BROWSER_BUNDLE_ID": "com.apple.Safari",
+            },
+            root=self.base,
+        )
+        self.assertTrue(custom_safari.is_safari)
+        self.assertEqual(custom_safari.browser_engine, "safari")
+
+        chrome_override = mj.load_config(
+            env={
+                **base_env,
+                "MJ_BROWSER_APP": "Safari",
+                "MJ_BROWSER_BUNDLE_ID": "com.google.Chrome",
+            },
+            root=self.base,
+        )
+        self.assertFalse(chrome_override.is_safari)
+        self.assertEqual(chrome_override.browser_engine, "chromium")
+
+        for chromium_app in (
+            "Comet",
+            "Google Chrome",
+            "Chrome",
+            "Brave Browser",
+            "Brave",
+            "Microsoft Edge",
+            "Edge",
+            "Chromium",
+            "Vivaldi",
+            "Arc",
+        ):
+            with self.subTest(chromium=chromium_app):
+                cfg = mj.load_config(
+                    env={**base_env, "MJ_BROWSER_APP": chromium_app}, root=self.base
+                )
+                self.assertFalse(cfg.is_safari)
+                self.assertEqual(cfg.browser_engine, "chromium")
+
+    def test_applescript_builders_safari_vs_chromium(self):
+        safari_open = mj.build_open_tab_applescript(self.cfg)
+        self.assertIn('tell application id "com.apple.Safari"', safari_open)
+        self.assertIn(
+            "if (exists document of w) and (exists current tab of w) then", safari_open
+        )
+        self.assertIn(
+            "make new document with properties {URL:item 1 of args}", safari_open
+        )
+        self.assertIn(
+            "set current tab to (make new tab with properties {URL:item 1 of args})",
+            safari_open,
+        )
+        self.assertNotIn("active tab index", safari_open)
+        self.assertNotIn("active tab", safari_open)
+
+        safari_url = mj.build_get_url_applescript(self.cfg)
+        self.assertIn('tell application id "com.apple.Safari"', safari_url)
+        self.assertIn("return URL of current tab of targetWindow", safari_url)
+        self.assertNotIn("active tab", safari_url)
+
+        safari_ident = mj.build_get_tab_identity_applescript(self.cfg)
+        self.assertIn('tell application id "com.apple.Safari"', safari_ident)
+        self.assertIn("name of targetWindow", safari_ident)
+        self.assertIn("name of current tab of targetWindow", safari_ident)
+        self.assertIn("URL of current tab of targetWindow", safari_ident)
+        self.assertNotIn("active tab", safari_ident)
+
+        stp_cfg = make_safari_config(
+            self.base,
+            browser_app="Safari Technology Preview",
+            browser_bundle_id="com.apple.SafariTechnologyPreview",
+        )
+        self.assertIn(
+            'tell application id "com.apple.SafariTechnologyPreview"',
+            mj.build_open_tab_applescript(stp_cfg),
+        )
+
+        chromium_cfg = make_test_config(self.base)
+        chromium_open = mj.build_open_tab_applescript(chromium_cfg)
+        self.assertIn('tell application id "ai.perplexity.comet"', chromium_open)
+        self.assertIn('if (count of windows) is 0 then error "Open Comet"', chromium_open)
+        self.assertIn(
+            "set newPage to make new tab with properties {URL:item 1 of args}",
+            chromium_open,
+        )
+        self.assertIn("set active tab index to count of tabs", chromium_open)
+        self.assertNotIn("current tab", chromium_open)
+        self.assertNotIn("make new document", chromium_open)
+
+        chromium_url = mj.build_get_url_applescript(chromium_cfg)
+        self.assertIn("return URL of active tab of front window", chromium_url)
+        self.assertNotIn("current tab", chromium_url)
+
+        bad_cfg = make_safari_config(
+            self.base, browser_app='Safari"\nquit', browser_bundle_id=None
+        )
+        with self.assertRaises(ValueError):
+            mj.build_open_tab_applescript(bad_cfg)
+
+    def test_safari_applescript_compiles_with_osacompile(self):
+        if not (
+            Path("/usr/bin/osacompile").is_file()
+            and Path("/Applications/Safari.app").exists()
+        ):
+            self.skipTest("osacompile or Safari.app not available")
+        for label, src in (
+            ("open_tab", mj.build_open_tab_applescript(self.cfg)),
+            ("get_url", mj.build_get_url_applescript(self.cfg)),
+            ("get_tab_identity", mj.build_get_tab_identity_applescript(self.cfg)),
+        ):
+            with self.subTest(script=label):
+                out_scpt = self.base / f"{label}.scpt"
+                proc = subprocess.run(
+                    ["/usr/bin/osacompile", "-o", str(out_scpt)],
+                    input=src,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_fresh_dispatches_safari_open_tab_script(self):
+        with (
+            patch.object(mj.subprocess, "run") as run_mock,
+            patch.object(mj, "wait_for", return_value=True),
+            patch.object(mj.time, "sleep"),
+        ):
+            run_mock.return_value = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            )
+            mj.fresh()
+            run_mock.assert_called_once()
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd[0], "/usr/bin/osascript")
+            self.assertEqual(cmd[1], "-e")
+            self.assertIn("set current tab to", cmd[2])
+            self.assertIn("make new document with properties", cmd[2])
+            self.assertNotIn("active tab index", cmd[2])
+            self.assertEqual(cmd[3], self.cfg.folder_url)
+
+    def test_safari_ax_title_child_static_text_and_textarea_label(self):
+        heading = _FakeNode(
+            "AXHeading",
+            Title="",
+            children=[
+                _FakeNode("AXStaticText", Value="Share “"),
+                _FakeNode("AXStaticText", Value=TEST_FOLDER_NAME),
+                _FakeNode("AXStaticText", Value="”"),
+            ],
+        )
+        folder_link = _FakeNode(
+            "AXLink",
+            Title="",
+            Description="",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[
+                _FakeNode("AXStaticText", Value=TEST_FOLDER_NAME),
+                _FakeNode("AXStaticText", Value="0 of 0 jobs finished"),
+            ],
+        )
+        access_btn = _FakeNode(
+            "AXButton",
+            Title="",
+            Description="",
+            children=[
+                _FakeNode("AXStaticText", Value="GENERAL ACCESS"),
+                _FakeNode("AXStaticText", Value="Private"),
+                _FakeNode("AXStaticText", Value="Only people with access"),
+            ],
+        )
+        send_btn = _FakeNode(
+            "AXButton",
+            Title="",
+            Description="",
+            Help="Submit prompt",
+            Enabled=True,
+            DOMClassList=["group-button"],
+            children=[_FakeNode("AXImage")],
+        )
+        label_node = _FakeNode("AXStaticText", Value="Prompt")
+        textarea = _FakeNode(
+            "AXTextArea",
+            Title="",
+            Description="",
+            TitleUIElement=label_node,
+            Value="user draft must never leak into title",
+        )
+        popup = _FakeNode("AXPopUpButton", Title="", Description="", Value="Image · 4:5")
+
+        with patch.object(mj, "a", side_effect=_fake_a):
+            self.assertEqual(mj.title(heading), f"Share “{TEST_FOLDER_NAME}”")
+            self.assertEqual(
+                mj.title(folder_link), f"{TEST_FOLDER_NAME} 0 of 0 jobs finished"
+            )
+            self.assertTrue(
+                mj._matches_folder_link(mj.title(folder_link), TEST_FOLDER_NAME)
+            )
+            self.assertEqual(mj.url(folder_link), self.cfg.folder_url)
+            self.assertEqual(
+                mj.title(access_btn), "GENERAL ACCESS Private Only people with access"
+            )
+            self.assertEqual(mj.title(send_btn), "")
+            self.assertEqual(mj.title(textarea), "Prompt")
+            self.assertEqual(mj.title(popup), "Image · 4:5")
+
+    def test_safari_url_extraction_and_applescript_fallback(self):
+        web_with_url = _FakeNode("AXWebArea", URL=_FakeNSURL(self.cfg.folder_url))
+        web_with_doc = _FakeNode(
+            "AXWebArea", URL=None, Document=_FakeNSURL(self.cfg.folder_url)
+        )
+        web_detached = _FakeNode("AXWebArea", URL=None, Document=None)
+
+        web_bound = _FakeNode(
+            "AXWebArea", URL=None, Document=None, Title="Midjourney"
+        )
+        win = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            Title="Midjourney",
+            children=[_FakeNode("AXTabGroup", children=[web_bound])],
+        )
+        app = _FakeNode(
+            "AXApplication",
+            FocusedWindow=win,
+            MainWindow=win,
+            Windows=[win],
+            children=[win],
+        )
+        _ = app  # keeps parent reference wired via _FakeNode
+
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(
+                mj,
+                "get_current_tab_identity",
+                return_value=(1, "Midjourney", "Midjourney", self.cfg.folder_url),
+            ) as fallback,
+        ):
+            self.assertEqual(mj.page_url(web_with_url), self.cfg.folder_url)
+            fallback.assert_not_called()
+
+            self.assertEqual(mj.page_url(web_with_doc), self.cfg.folder_url)
+            fallback.assert_not_called()
+
+            # Detached web node with no verified AXStandardWindow fails closed
+            self.assertEqual(mj.page_url(web_detached), "")
+            fallback.assert_not_called()
+
+            # Bound unique foreground AXStandardWindow with matching title succeeds
+            self.assertEqual(mj.page_url(web_bound), self.cfg.folder_url)
+            fallback.assert_called_once()
+
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", return_value=web_bound),
+            patch.object(
+                mj, "get_current_tab_identity", side_effect=RuntimeError("denied")
+            ),
+        ):
+            self.assertEqual(mj.page_url(web_bound), "")
+            with self.assertRaisesRegex(ValueError, "Please open"):
+                mj.view()
+
+        mj.set_config(make_test_config(self.base))
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "get_current_tab_identity") as fallback,
+        ):
+            self.assertEqual(mj.page_url(web_bound), "")
+            fallback.assert_not_called()
+
+    def test_safari_web_area_selection_ignores_extension_sidebar(self):
+        ext_web = _FakeNode(
+            "AXWebArea", URL=_FakeNSURL("safari-web-extension://ext-id/sidebar.html")
+        )
+        mj_web = _FakeNode("AXWebArea", URL=_FakeNSURL(self.cfg.folder_url))
+        win = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            children=[
+                _FakeNode("AXSplitGroup", children=[ext_web, _FakeNode("AXTabGroup", children=[mj_web])])
+            ],
+        )
+        with (
+            patch.object(mj, "window", return_value=win),
+            patch.object(mj, "a", side_effect=_fake_a),
+        ):
+            self.assertIs(mj.page(), mj_web)
+
+    def test_safari_share_modal_list_stripped_sole_owner_and_collaborators(self):
+        def build_main_web():
+            return _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[
+                    _FakeNode(
+                        "AXLink",
+                        URL=_FakeNSURL(self.cfg.folder_url),
+                        children=[_FakeNode("AXStaticText", Value=TEST_FOLDER_NAME)],
+                    ),
+                    _FakeNode(
+                        "AXButton",
+                        children=[_FakeNode("AXStaticText", Value="Share")],
+                    ),
+                ],
+            )
+
+        def build_modal_web(member_nodes, access_chunks):
+            close_btn = _FakeNode("AXButton", Description="Close")
+            dialog = _FakeNode(
+                "AXDialog",
+                children=[
+                    _FakeNode(
+                        "AXHeading",
+                        children=[
+                            _FakeNode("AXStaticText", Value="Share “"),
+                            _FakeNode("AXStaticText", Value=TEST_FOLDER_NAME),
+                            _FakeNode("AXStaticText", Value="”"),
+                        ],
+                    ),
+                    *member_nodes,
+                    _FakeNode(
+                        "AXButton",
+                        children=[_FakeNode("AXStaticText", Value=c) for c in access_chunks],
+                    ),
+                    close_btn,
+                ],
+            )
+            return (
+                _FakeNode(
+                    "AXWebArea",
+                    URL=_FakeNSURL(self.cfg.folder_url),
+                    children=[dialog],
+                ),
+                close_btn,
+            )
+
+        def run_case(member_nodes, access_chunks, cfg=None):
+            if cfg is not None:
+                mj.set_config(cfg)
+            main_web = build_main_web()
+            modal_web, close_btn = build_modal_web(member_nodes, access_chunks)
+            with (
+                patch.object(mj, "a", side_effect=_fake_a),
+                patch.object(mj, "page", side_effect=[main_web, modal_web, main_web]),
+                patch.object(mj, "press") as press_mock,
+                patch.object(mj.time, "sleep"),
+            ):
+                try:
+                    mj.auth()
+                    return True, press_mock.call_args_list, close_btn
+                except ValueError:
+                    return False, press_mock.call_args_list, close_btn
+
+        private_chunks = ["GENERAL ACCESS", "Private", "Only people with access"]
+
+        # Case A: Safari list-style:none <ul> -> AXGroup with sole owner + whitespace nodes
+        sole_ul = _FakeNode(
+            "AXGroup",
+            children=[
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value=f" {TEST_OWNER} "),
+                        _FakeNode("AXStaticText", Value=" "),
+                        _FakeNode("AXStaticText", Value="you"),
+                        _FakeNode("AXStaticText", Value="Owner"),
+                    ],
+                )
+            ],
+        )
+        ok, calls, close_btn = run_case([sole_ul], private_chunks)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[1].args[0], close_btn)
+
+        # Case B: Safari list-style:none <ul> with a second collaborator -> MUST REJECT
+        two_member_ul = _FakeNode(
+            "AXGroup",
+            children=[
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value=TEST_OWNER),
+                        _FakeNode("AXStaticText", Value="you"),
+                        _FakeNode("AXStaticText", Value="Owner"),
+                    ],
+                ),
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value="alice"),
+                        _FakeNode("AXStaticText", Value="Viewer"),
+                    ],
+                ),
+            ],
+        )
+        ok, calls, close_btn = run_case([two_member_ul], private_chunks)
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+        # Case C: Direct sibling row AXGroups under AXDialog -> MUST REJECT
+        owner_row = _FakeNode(
+            "AXGroup",
+            children=[
+                _FakeNode("AXStaticText", Value=TEST_OWNER),
+                _FakeNode("AXStaticText", Value="you"),
+                _FakeNode("AXStaticText", Value="Owner"),
+            ],
+        )
+        collab_row = _FakeNode(
+            "AXGroup",
+            children=[
+                _FakeNode("AXStaticText", Value="bob"),
+                _FakeNode("AXStaticText", Value="Editor"),
+            ],
+        )
+        ok, calls, close_btn = run_case([owner_row, collab_row], private_chunks)
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+        # Case D: AXList present with collaborator -> MUST REJECT (never bypass AXList)
+        axlist_shared = _FakeNode(
+            "AXList",
+            children=[
+                _FakeNode("AXStaticText", Value=TEST_OWNER),
+                _FakeNode("AXStaticText", Value="you"),
+                _FakeNode("AXStaticText", Value="Owner"),
+                _FakeNode("AXStaticText", Value="eve"),
+                _FakeNode("AXStaticText", Value="Editor"),
+            ],
+        )
+        ok, calls, close_btn = run_case([axlist_shared], private_chunks)
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+        # Case E: Public access -> MUST REJECT
+        ok, calls, close_btn = run_case(
+            [sole_ul], ["GENERAL ACCESS", "Anyone with the link"]
+        )
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+        # Case F: AXGroup-only tree on Chromium -> MUST REJECT (Safari-only fallback)
+        ok, calls, close_btn = run_case(
+            [sole_ul], private_chunks, cfg=make_test_config(self.base)
+        )
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+    def test_safari_popup_option_buttons_and_imagine_dry_run(self):
+        text = "A quiet lotus garden in morning mist"
+        line = mj.build(text, "4:5")
+
+        def make_web(prompt_val: str, image_label: str, settings_label: str):
+            prompt = _FakeNode(
+                "AXTextArea",
+                Description="Prompt",
+                Value=prompt_val,
+                Focused=True,
+            )
+            send = _FakeNode(
+                "AXButton",
+                Title="",
+                Description="",
+                Enabled=True,
+                DOMClassList=["group-button"],
+            )
+            # Safari maps <button aria-haspopup="dialog"> to AXButton + HasPopup/PopupValue.
+            img_btn = _FakeNode(
+                "AXButton", HasPopup=True, children=[_FakeNode("AXStaticText", Value=image_label)]
+            )
+            att_btn = _FakeNode("AXButton", PopupValue="dialog", Title="Attachments")
+            sty_btn = _FakeNode("AXButton", HasPopup=True, Title="Styles")
+            per_btn = _FakeNode("AXButton", HasPopup="menu", Title="Personalization")
+            set_btn = _FakeNode(
+                "AXButton",
+                HasPopup=True,
+                children=[_FakeNode("AXStaticText", Value=settings_label)],
+            )
+            # Non-popup sidebar Settings button must NOT be confused with prompt Settings!
+            sidebar_settings = _FakeNode("AXButton", Title="Settings")
+            web = _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[
+                    sidebar_settings,
+                    prompt,
+                    send,
+                    img_btn,
+                    att_btn,
+                    sty_btn,
+                    per_btn,
+                    set_btn,
+                ],
+            )
+            return web, prompt, send
+
+        before_web, before_prompt, _ = make_web("", "Image", "Settings · Relax")
+        after_ok_web, after_ok_prompt, _ = make_web(
+            line, "Image · 4:5", "Settings · raw · Relax"
+        )
+
+        with patch.object(mj, "a", side_effect=_fake_a):
+            self.assertEqual(
+                mj.opts(list(mj.walk(before_web))),
+                ["Image", "Attachments", "Styles", "Personalization", "Settings · Relax"],
+            )
+
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "auth", return_value=list(mj.walk(before_web))),
+            patch.object(mj, "page", side_effect=[after_ok_web, after_ok_web]),
+            patch.object(mj, "set_prompt") as write_mock,
+            patch.object(mj, "press") as press_mock,
+        ):
+            res = mj.imagine.__wrapped__(text, "safari-dry-01", aspect="4:5", submit=False)
+            self.assertTrue(res["ready"])
+            self.assertFalse(res["submitted"])
+            self.assertEqual(res["owner"], TEST_OWNER)
+            self.assertEqual(
+                [c.args for c in write_mock.call_args_list],
+                [(before_prompt, line), (after_ok_prompt, "")],
+            )
+            press_mock.assert_not_called()
+
+        after_fast_web, after_fast_prompt, _ = make_web(
+            line, "Image · 4:5", "Settings · raw · Fast"
+        )
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "auth", return_value=list(mj.walk(before_web))),
+            patch.object(mj, "page", side_effect=[after_fast_web, after_fast_web]),
+            patch.object(mj, "set_prompt") as write_mock,
+            patch.object(mj, "press") as press_mock,
+        ):
+            with self.assertRaisesRegex(ValueError, "Could not verify"):
+                mj.imagine.__wrapped__(text, "safari-fast-01", aspect="4:5", submit=True)
+            self.assertEqual(
+                [c.args for c in write_mock.call_args_list],
+                [(before_prompt, line), (after_fast_prompt, "")],
+            )
+            press_mock.assert_not_called()
+
+    def test_safari_observe_deep_job_card_wrapper_and_isolation(self):
+        job_a = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        job_b = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+
+        thumbs_a = [
+            _FakeNode(
+                "AXLink",
+                URL=_FakeNSURL(f"https://www.midjourney.com/jobs/{job_a}?index={k}"),
+                children=[_FakeNode("AXStaticText", Value="quiet lotus garden")],
+            )
+            for k in range(4)
+        ]
+        # 5 wrapper levels between thumbnail link and job card holding Rerun
+        inner = _FakeNode("AXGroup", children=thumbs_a)
+        for _ in range(3):
+            inner = _FakeNode("AXGroup", children=[inner])
+        rerun_a = _FakeNode("AXButton", Title="Rerun", Enabled=True)
+        card_a = _FakeNode("AXGroup", children=[inner, rerun_a])
+        sidebar = _FakeNode(
+            "AXLink",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[_FakeNode("AXStaticText", Value=f"{TEST_FOLDER_NAME}, 1 of 1 jobs finished")],
+        )
+        web = _FakeNode(
+            "AXWebArea", URL=_FakeNSURL(self.cfg.folder_url), children=[sidebar, card_a]
+        )
+        rec = {"request": "safari-deep", "prefix": "quiet lotus", "previous": []}
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", return_value=web),
+        ):
+            res = mj.observe(rec)
+            self.assertEqual(res["status"], "complete")
+            self.assertEqual(res["job"], job_a)
+
+        # Isolation: if job_a has NO Rerun button, climbing must NOT pull in sibling job_b's Rerun!
+        thumbs_a2 = [
+            _FakeNode(
+                "AXLink",
+                URL=_FakeNSURL(f"https://www.midjourney.com/jobs/{job_a}?index={k}"),
+                children=[_FakeNode("AXStaticText", Value="quiet lotus garden")],
+            )
+            for k in range(4)
+        ]
+        card_a_no_rerun = _FakeNode(
+            "AXGroup", children=[_FakeNode("AXGroup", children=[_FakeNode("AXGroup", children=thumbs_a2)])]
+        )
+        card_b = _FakeNode(
+            "AXGroup",
+            children=[
+                _FakeNode(
+                    "AXLink",
+                    URL=_FakeNSURL(f"https://www.midjourney.com/jobs/{job_b}?index=0"),
+                    Title="other job",
+                ),
+                _FakeNode("AXButton", Title="Rerun", Enabled=True),
+            ],
+        )
+        shared_feed = _FakeNode("AXGroup", children=[card_a_no_rerun, card_b])
+        web2 = _FakeNode(
+            "AXWebArea", URL=_FakeNSURL(self.cfg.folder_url), children=[sidebar, shared_feed]
+        )
+        rec2 = {"request": "safari-iso", "prefix": "quiet lotus", "previous": [job_b]}
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", return_value=web2),
+        ):
+            res2 = mj.observe(rec2)
+            self.assertEqual(res2["status"], "pending")
+
+    def test_safari_and_chromium_download_filename_matching(self):
+        job_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        pat = mj._download_name_re(TEST_OWNER, job_id, 0)
+        for valid in (
+            f"{TEST_OWNER}_lotus_garden_{job_id}_0.png",
+            f"{TEST_OWNER}_lotus_garden_{job_id}_0 (1).png",
+            f"{TEST_OWNER}_lotus_garden_{job_id}_0-1.png",
+            f"{TEST_OWNER}_lotus_garden_{job_id}_0-2.png",
+        ):
+            with self.subTest(valid=valid):
+                self.assertIsNotNone(pat.fullmatch(valid))
+        for invalid in (
+            f"{TEST_OWNER}_lotus_garden_{job_id}_0.png.download",
+            f"{TEST_OWNER}_lotus_garden_{job_id}_0.png.crdownload",
+            f"other_owner_lotus_garden_{job_id}_0.png",
+            f"{TEST_OWNER}_lotus_garden_{job_id}_1.png",
+            f"{TEST_OWNER}_lotus_garden_{job_id}_0-extra.png",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(pat.fullmatch(invalid))
+
+    def test_safari_restore_accepts_detail_url_variants(self):
+        job_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        rec = {
+            "request": "safari-restore",
+            "digest": "abc",
+            "status": "complete",
+            "job": job_id,
+            "previous": [],
+            "prefix": "quiet lotus",
+            "aspect": "4:5",
+        }
+        (self.cfg.state_dir / "safari-restore.json").write_text(json.dumps(rec))
+
+        for detail_url in (
+            f"https://www.midjourney.com/jobs/{job_id}?index=0",
+            f"https://www.midjourney.com/jobs/{job_id}?index=0&from=folder",
+        ):
+            with self.subTest(url=detail_url):
+                close_btn = _FakeNode("AXButton", Description="Close")
+                detail_web = _FakeNode(
+                    "AXWebArea",
+                    URL=_FakeNSURL(detail_url),
+                    children=[
+                        _FakeNode("AXLink", URL=_FakeNSURL(self.cfg.folder_url)),
+                        close_btn,
+                    ],
+                )
+                folder_web = _FakeNode("AXWebArea", URL=_FakeNSURL(self.cfg.folder_url))
+                job_link = _FakeNode(
+                    "AXLink",
+                    URL=_FakeNSURL(f"https://www.midjourney.com/jobs/{job_id}?index=0"),
+                )
+                with (
+                    patch.object(mj, "a", side_effect=_fake_a),
+                    patch.object(mj, "page", side_effect=[detail_web, folder_web]),
+                    patch.object(mj, "press") as press_mock,
+                    patch.object(mj, "auth", return_value=[job_link]),
+                    patch.object(mj.time, "sleep"),
+                ):
+                    res = mj.restore.__wrapped__("safari-restore", index=1)
+                    self.assertTrue(res["restored"])
+                    self.assertEqual(res["folder"], self.cfg.folder_url)
+                    press_mock.assert_called_once_with(close_btn)
+
+    def test_r1_h1_share_modal_blocks_all_adversarial_collaborator_bypasses(self):
+        def make_main_web():
+            return _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[
+                    _FakeNode(
+                        "AXLink",
+                        URL=_FakeNSURL(self.cfg.folder_url),
+                        children=[_FakeNode("AXStaticText", Value=TEST_FOLDER_NAME)],
+                    ),
+                    _FakeNode(
+                        "AXButton",
+                        children=[_FakeNode("AXStaticText", Value="Share")],
+                    ),
+                ],
+            )
+
+        def make_owner_row():
+            return _FakeNode(
+                "AXGroup",
+                children=[
+                    _FakeNode("AXStaticText", Value=TEST_OWNER),
+                    _FakeNode("AXStaticText", Value="you"),
+                    _FakeNode("AXStaticText", Value="Owner"),
+                ],
+            )
+
+        def make_access_btn():
+            return _FakeNode(
+                "AXButton",
+                children=[
+                    _FakeNode("AXStaticText", Value="GENERAL ACCESS"),
+                    _FakeNode("AXStaticText", Value="Private"),
+                    _FakeNode("AXStaticText", Value="Only people with access"),
+                ],
+            )
+
+        def make_heading():
+            return _FakeNode(
+                "AXHeading",
+                children=[_FakeNode("AXStaticText", Value=f"Share “{TEST_FOLDER_NAME}”")],
+            )
+
+        def run_modal(dialog, close_btn):
+            main_web = make_main_web()
+            modal_web = _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[dialog],
+            )
+            with (
+                patch.object(mj, "a", side_effect=_fake_a),
+                patch.object(mj, "page", side_effect=[main_web, modal_web, main_web]),
+                patch.object(mj, "press") as press_mock,
+                patch.object(mj.time, "sleep"),
+            ):
+                try:
+                    mj.auth()
+                    return True, press_mock.call_args_list
+                except ValueError:
+                    return False, press_mock.call_args_list
+
+        # Counterexample A1: owner_row grouped with GENERAL ACCESS, collaborator in sibling group
+        close_a1 = _FakeNode("AXButton", Description="Close")
+        dialog_a1 = _FakeNode(
+            "AXDialog",
+            children=[
+                make_heading(),
+                _FakeNode("AXGroup", children=[make_owner_row(), make_access_btn()]),
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode(
+                            "AXGroup",
+                            children=[
+                                _FakeNode("AXStaticText", Value="alice"),
+                                _FakeNode("AXStaticText", Value="Editor"),
+                            ],
+                        )
+                    ],
+                ),
+                close_a1,
+            ],
+        )
+        ok, calls = run_modal(dialog_a1, close_a1)
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_a1)
+
+        # Counterexample A1-nested: all 3 anchors inside inner AXGroup while collaborator sits in sibling of AXDialog
+        close_a1n = _FakeNode("AXButton", Description="Close")
+        dialog_a1n = _FakeNode(
+            "AXDialog",
+            children=[
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        make_heading(),
+                        make_owner_row(),
+                        make_access_btn(),
+                        close_a1n,
+                    ],
+                ),
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value="alice"),
+                        _FakeNode("AXStaticText", Value="Editor"),
+                    ],
+                ),
+            ],
+        )
+        ok, calls = run_modal(dialog_a1n, close_a1n)
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_a1n)
+
+        # Counterexample A2: collaborator with 1 AXStaticText + non-blocklisted AXPopUpButton("Pending")
+        close_a2 = _FakeNode("AXButton", Description="Close")
+        dialog_a2 = _FakeNode(
+            "AXDialog",
+            children=[
+                make_heading(),
+                make_owner_row(),
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value="bob_collaborator"),
+                        _FakeNode("AXPopUpButton", Title="Pending"),
+                    ],
+                ),
+                make_access_btn(),
+                close_a2,
+            ],
+        )
+        ok, calls = run_modal(dialog_a2, close_a2)
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_a2)
+
+        # Counterexample A3: collaborator inside sibling AXGroup containing AXHeading("Pending invitations")
+        close_a3 = _FakeNode("AXButton", Description="Close")
+        dialog_a3 = _FakeNode(
+            "AXDialog",
+            children=[
+                make_heading(),
+                make_owner_row(),
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode(
+                            "AXHeading",
+                            children=[_FakeNode("AXStaticText", Value="Pending invitations")],
+                        ),
+                        _FakeNode(
+                            "AXGroup",
+                            children=[
+                                _FakeNode("AXStaticText", Value="eve"),
+                                _FakeNode("AXStaticText", Value="Invited"),
+                            ],
+                        ),
+                    ],
+                ),
+                make_access_btn(),
+                close_a3,
+            ],
+        )
+        ok, calls = run_modal(dialog_a3, close_a3)
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_a3)
+
+        # Positive control: sole owner with allowed static chrome ("People with access", Copy link, invite field)
+        close_ok = _FakeNode("AXButton", Description="Close")
+        dialog_ok = _FakeNode(
+            "AXDialog",
+            children=[
+                make_heading(),
+                _FakeNode("AXTextField", PlaceholderValue="Invite by username"),
+                _FakeNode("AXStaticText", Value="People with access"),
+                _FakeNode("AXGroup", children=[make_owner_row()]),
+                make_access_btn(),
+                _FakeNode("AXButton", Title="Copy link"),
+                close_ok,
+            ],
+        )
+        ok, calls = run_modal(dialog_ok, close_ok)
+        self.assertTrue(ok)
+        self.assertIs(calls[-1].args[0], close_ok)
+
+    def test_r1_m3_background_axlist_does_not_reject_safari_share_modal(self):
+        main_web = _FakeNode(
+            "AXWebArea",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[
+                _FakeNode(
+                    "AXList",
+                    children=[
+                        _FakeNode("AXStaticText", Value="Home"),
+                        _FakeNode("AXStaticText", Value="Explore"),
+                    ],
+                ),
+                _FakeNode(
+                    "AXLink",
+                    URL=_FakeNSURL(self.cfg.folder_url),
+                    children=[_FakeNode("AXStaticText", Value=TEST_FOLDER_NAME)],
+                ),
+                _FakeNode("AXButton", Title="Share"),
+            ],
+        )
+        close_btn = _FakeNode("AXButton", Description="Close")
+        dialog = _FakeNode(
+            "AXDialog",
+            children=[
+                _FakeNode("AXHeading", Title=f"Share “{TEST_FOLDER_NAME}”"),
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value=TEST_OWNER),
+                        _FakeNode("AXStaticText", Value="you"),
+                        _FakeNode("AXStaticText", Value="Owner"),
+                    ],
+                ),
+                _FakeNode(
+                    "AXButton", Title="GENERAL ACCESS Private Only people with access"
+                ),
+                close_btn,
+            ],
+        )
+        # Background page has an unrelated sidebar AXList outside the Share modal
+        modal_web = _FakeNode(
+            "AXWebArea",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[
+                _FakeNode(
+                    "AXList",
+                    children=[
+                        _FakeNode("AXStaticText", Value="Home"),
+                        _FakeNode("AXStaticText", Value="Explore"),
+                    ],
+                ),
+                dialog,
+            ],
+        )
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", side_effect=[main_web, modal_web, main_web]),
+            patch.object(mj, "press") as press_mock,
+            patch.object(mj.time, "sleep"),
+        ):
+            mj.auth()
+            self.assertIs(press_mock.call_args_list[-1].args[0], close_btn)
+
+        # Two AXLists inside the Share modal itself (e.g. members + pending invites) -> MUST REJECT
+        close_btn2 = _FakeNode("AXButton", Description="Close")
+        dialog_two_lists = _FakeNode(
+            "AXDialog",
+            children=[
+                _FakeNode("AXHeading", Title=f"Share “{TEST_FOLDER_NAME}”"),
+                _FakeNode(
+                    "AXList",
+                    children=[
+                        _FakeNode("AXStaticText", Value=TEST_OWNER),
+                        _FakeNode("AXStaticText", Value="you"),
+                        _FakeNode("AXStaticText", Value="Owner"),
+                    ],
+                ),
+                _FakeNode(
+                    "AXList",
+                    children=[
+                        _FakeNode("AXStaticText", Value="pending_user"),
+                        _FakeNode("AXStaticText", Value="Pending"),
+                    ],
+                ),
+                _FakeNode(
+                    "AXButton", Title="GENERAL ACCESS Private Only people with access"
+                ),
+                close_btn2,
+            ],
+        )
+        modal_web2 = _FakeNode(
+            "AXWebArea",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[dialog_two_lists],
+        )
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", side_effect=[main_web, modal_web2, main_web]),
+            patch.object(mj, "press") as press_mock,
+            patch.object(mj.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Cannot verify"):
+                mj.auth()
+            self.assertIs(press_mock.call_args_list[-1].args[0], close_btn2)
+
+    def test_r1_h2_cross_window_and_extension_sidebar_url_fallback_blocked(self):
+        # Counterexample B1: FocusedWindow is AXDialog (Settings), fallback Window B has no URL/Document
+        wrong_web = _FakeNode("AXWebArea", URL=None, Document=None, Title="Other Site")
+        win_b = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            Title="Other Site",
+            children=[wrong_web],
+        )
+        settings_dlg = _FakeNode("AXWindow", Subrole="AXDialog", Title="Settings")
+        _app_b1 = _FakeNode(
+            "AXApplication",
+            FocusedWindow=settings_dlg,
+            MainWindow=win_b,
+            Windows=[settings_dlg, win_b],
+            children=[settings_dlg, win_b],
+        )
+        _ = _app_b1
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", return_value=wrong_web),
+            patch.object(
+                mj,
+                "get_current_tab_identity",
+                return_value=(1, "Midjourney", "Midjourney", self.cfg.folder_url),
+            ) as ident_mock,
+        ):
+            self.assertEqual(mj.page_url(wrong_web), "")
+            ident_mock.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "Please open"):
+                mj.view()
+
+        # Counterexample B1b: restore() hits Window B while Safari has 2 windows -> never clicks Close
+        job_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        (self.cfg.state_dir / "adv-restore.json").write_text(
+            json.dumps(
+                {
+                    "request": "adv-restore",
+                    "digest": "abc",
+                    "status": "complete",
+                    "job": job_id,
+                    "previous": [],
+                    "prefix": "quiet lotus",
+                    "aspect": "4:5",
+                }
+            )
+        )
+        wrong_close = _FakeNode("AXButton", Description="Close")
+        wrong_detail_web = _FakeNode(
+            "AXWebArea",
+            URL=None,
+            Document=None,
+            Title="Wrong Window",
+            children=[
+                _FakeNode("AXLink", URL=_FakeNSURL(self.cfg.folder_url)),
+                wrong_close,
+            ],
+        )
+        win_a = _FakeNode("AXWindow", Subrole="AXStandardWindow", Title="Midjourney")
+        win_b2 = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            Title="Wrong Window",
+            children=[wrong_detail_web],
+        )
+        _app_b1b = _FakeNode(
+            "AXApplication",
+            FocusedWindow=win_a,
+            MainWindow=win_b2,
+            Windows=[win_a, win_b2],
+            children=[win_a, win_b2],
+        )
+        _ = _app_b1b
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", return_value=wrong_detail_web),
+            patch.object(
+                mj,
+                "get_current_tab_identity",
+                return_value=(
+                    2,
+                    "Midjourney",
+                    "Midjourney",
+                    f"https://www.midjourney.com/jobs/{job_id}?index=0",
+                ),
+            ),
+            patch.object(mj, "press") as press_mock,
+        ):
+            with self.assertRaisesRegex(ValueError, "Unexpected detail"):
+                mj.restore.__wrapped__("adv-restore", index=1)
+            press_mock.assert_not_called()
+
+        # Counterexample B2: [ext_sidebar(None, None), mj_main(None, folder_url)] -> selects mj_main
+        ext_blank = _FakeNode("AXWebArea", URL=None, Document=None)
+        mj_doc_only = _FakeNode(
+            "AXWebArea", URL=None, Document=_FakeNSURL(self.cfg.folder_url)
+        )
+        win_b2_doc = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            Title="Midjourney",
+            children=[_FakeNode("AXSplitGroup", children=[ext_blank, mj_doc_only])],
+        )
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "window", return_value=win_b2_doc),
+        ):
+            self.assertIs(mj.page(), mj_doc_only)
+
+        # Two AXWebAreas both with URL=None and Document=None -> MUST fail closed (never pick candidates[0])
+        ext_blank2 = _FakeNode("AXWebArea", URL=None, Document=None)
+        mj_blank2 = _FakeNode("AXWebArea", URL=None, Document=None)
+        win_ambig = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            Title="Midjourney",
+            children=[_FakeNode("AXSplitGroup", children=[ext_blank2, mj_blank2])],
+        )
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "window", return_value=win_ambig),
+        ):
+            with self.assertRaisesRegex(ValueError, "No active Safari web page"):
+                mj.page()
+
+        # Single window with doc_count=2 or title mismatch in AppleScript -> MUST fail closed
+        solo_web = _FakeNode("AXWebArea", URL=None, Document=None, Title="Other")
+        solo_win = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            Title="Other Window",
+            children=[solo_web],
+        )
+        _app_solo = _FakeNode(
+            "AXApplication",
+            FocusedWindow=solo_win,
+            MainWindow=solo_win,
+            Windows=[solo_win],
+            children=[solo_win],
+        )
+        _ = _app_solo
+        for ident_ret in (
+            (2, "Other Window", "Other", self.cfg.folder_url),
+            (1, "Midjourney", "Midjourney", self.cfg.folder_url),
+            (1, "Other Window", "Different Tab", self.cfg.folder_url),
+        ):
+            with (
+                self.subTest(ident=ident_ret),
+                patch.object(mj, "a", side_effect=_fake_a),
+                patch.object(mj, "get_current_tab_identity", return_value=ident_ret),
+            ):
+                self.assertEqual(mj.page_url(solo_web), "")
+
+    def test_r1_m1_applescript_rejects_bad_browser_app_even_with_valid_bundle_id(self):
+        payload = 'Safari"\ndo shell script "echo pwned"\n--'
+        bad_safari = make_safari_config(
+            self.base, browser_app=payload, browser_bundle_id="com.apple.Safari"
+        )
+        bad_chrome = mj.Config(
+            folder_id=TEST_FOLDER_ID,
+            folder_name=TEST_FOLDER_NAME,
+            owner=TEST_OWNER,
+            browser_app=payload,
+            browser_bundle_id="com.google.Chrome",
+            output_dir=self.base / "downloads",
+            state_dir=self.base / ".state",
+            browser_downloads_dir=self.base / "browser-downloads",
+        )
+        for bad_cfg in (bad_safari, bad_chrome):
+            with self.assertRaisesRegex(ValueError, "Invalid browser_app"):
+                mj.build_get_url_applescript(bad_cfg)
+            with self.assertRaisesRegex(ValueError, "Invalid browser_app"):
+                mj.build_open_tab_applescript(bad_cfg)
+        with self.assertRaisesRegex(ValueError, "Invalid browser_app"):
+            mj.build_get_tab_identity_applescript(bad_safari)
+
+    def test_r1_l1_job_card_never_climbs_past_web_area_into_window(self):
+        job_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        thumbs = [
+            _FakeNode(
+                "AXLink",
+                URL=_FakeNSURL(f"https://www.midjourney.com/jobs/{job_id}?index={k}"),
+                children=[_FakeNode("AXStaticText", Value="quiet lotus garden")],
+            )
+            for k in range(4)
+        ]
+        # Shallow card only 1 AXGroup below AXWebArea (depth <= 3 from AXWebArea!)
+        shallow_card = _FakeNode("AXGroup", children=thumbs)
+        sidebar = _FakeNode(
+            "AXLink",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[_FakeNode("AXStaticText", Value=f"{TEST_FOLDER_NAME}, 1 of 1 jobs finished")],
+        )
+        web = _FakeNode(
+            "AXWebArea",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[sidebar, shallow_card],
+        )
+        # Stray Rerun button outside AXWebArea on AXWindow must NEVER be reached!
+        win = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            children=[web, _FakeNode("AXButton", Title="Rerun", Enabled=True)],
+        )
+        _ = win
+        rec = {"request": "safari-shallow", "prefix": "quiet lotus", "previous": []}
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", return_value=web),
+        ):
+            res = mj.observe(rec)
+            self.assertEqual(res["status"], "pending")
+
+    def test_r1_l2_popup_button_accepts_int_and_nsnumber_one(self):
+        import Foundation
+
+        btn_int1 = _FakeNode("AXButton", HasPopup=1, Title="Image")
+        btn_int0 = _FakeNode("AXButton", HasPopup=0, Title="Settings")
+        btn_ns_int1 = _FakeNode(
+            "AXButton", HasPopup=Foundation.NSNumber.numberWithInt_(1), Title="Styles"
+        )
+        btn_ns_int0 = _FakeNode(
+            "AXButton", HasPopup=Foundation.NSNumber.numberWithInt_(0), Title="Ignored"
+        )
+        btn_ns_bool = _FakeNode(
+            "AXButton",
+            HasPopup=Foundation.NSNumber.numberWithBool_(True),
+            Title="Attachments",
+        )
+        with patch.object(mj, "a", side_effect=_fake_a):
+            self.assertEqual(
+                mj.opts([btn_int1, btn_int0, btn_ns_int1, btn_ns_int0, btn_ns_bool]),
+                ["Image", "Styles", "Attachments"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

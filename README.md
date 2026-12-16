@@ -17,7 +17,7 @@
 | 安全维度 | 实现方式 |
 | --- | --- |
 | **不碰凭据** | 不读取、不导出、不存储任何 Cookie、密码、Session Token 或验证码；不开启远程调试端口 |
-| **只操作可见界面** | 通过 macOS Accessibility 树读取和点击已登录浏览器（默认 Comet，也支持 Chrome 等 Chromium 浏览器）中的可见控件 |
+| **只操作可见界面** | 通过 macOS Accessibility 树读取和点击已登录浏览器（原生支持 **Safari** / **Safari Technology Preview** 以及默认 Comet、Chrome 等 Chromium 系浏览器）中的可见控件 |
 | **单目录强隔离** | 必须绑定**一个**指定的 Midjourney **Private** 目录（UUID + 目录名），页面 URL 偏离立即中止 |
 | **实时所有者核验** | 每次敏感操作前打开目录的 `Share` 面板，核验标题 `Share “<目录名>”`、成员列表精确为 `[<owner>, "you", "Owner"]` 且访问权限为 `GENERAL ACCESS Private`，核验后立即关闭弹窗（失败也会关闭） |
 | **只用 Relax + Raw + 白名单参数** | 强制拼装 `--ar <aspect> --raw --relax`，仅放行受控白名单参数（`--p`/`--profile`、`--sref`、`--s`/`--stylize`、`--raw`、`--ar`、`--exp`、`--v 9`/`8.2`、`--relax`）并逐项校验取值；一律拦截 `--fast`、`--turbo`、未知 `--` 参数、`{}` 排列、URL、图片附件及控制字符 |
@@ -32,13 +32,17 @@
 
 1. **操作系统**：macOS（依赖 `AppKit`、`ApplicationServices` 和 `/usr/bin/osascript`）。
 2. **Python & `uv`**：Python 3.11+（推荐 3.13）及 [uv](https://docs.astral.sh/uv/)。
-3. **浏览器**：已登录 `https://www.midjourney.com/` 的 Chromium 系浏览器（默认 **Comet**，也支持 **Google Chrome**、**Brave Browser**、**Microsoft Edge**、**Chromium**、**Vivaldi**、**Arc**）。
+3. **浏览器**：已登录 `https://www.midjourney.com/` 的 **Safari**（含 **Safari Technology Preview**）或 Chromium 系浏览器（默认 **Comet**，也支持 **Google Chrome**、**Brave Browser**、**Microsoft Edge**、**Chromium**、**Vivaldi**、**Arc**）。
    - Midjourney 页面语言必须为 **英文**（控件按英文标签识别，如 `Share`、`Prompt`、`Download image`、`Rerun`、`Close`）。
    - 请在浏览器设置中允许 `https://www.midjourney.com` 自动下载多个文件（否则连续下载 4 张原图时可能被拦截弹窗打断）。
+   - **Safari 专属配置要点**：
+     - 将 `MJ_BROWSER_APP`（或 `config.json` 的 `browser_app`）设为 `Safari`（自动匹配 `com.apple.Safari`；使用技术预览版可设为 `Safari Technology Preview`）。
+     - 允许下载：`Safari → 设置 → 网站 → 下载`，将 `midjourney.com`（或 `www.midjourney.com`）设为 **允许 (Allow)**，避免下载 PNG 时弹出系统确认框中断流程。
+     - 保持目标 Private 目录标签页在 Safari 窗口中处于当前打开状态（或授权自动化权限后使用 `status(open_folder=true)` 自动打开标签页；若 Safari 当前无窗口，会自动新建窗口打开）。
    - 在 Midjourney 中新建一个 **Private** 目录，记下它的目录 UUID（URL 中 `/folders/<UUID>` 部分）、目录完整名称，以及你的账号显示名（打开目录右上角 `Share` 弹窗可见）。
 4. **macOS 系统权限**（授予实际启动 MCP 服务的宿主应用，例如 Terminal、iTerm2、Warp、Codex、Claude Code、Antigravity 等）：
    - **辅助功能 (Accessibility)**：`系统设置 → 隐私与安全性 → 辅助功能`，勾选你的终端或 IDE/MCP 宿主。
-   - **自动化 (Automation)**：`系统设置 → 隐私与安全性 → 自动化`，允许宿主控制目标浏览器（仅在使用 `status(open_folder=true)` 打开新标签页时需要）。
+   - **自动化 (Automation)**：`系统设置 → 隐私与安全性 → 自动化`，允许宿主控制目标浏览器（例如允许控制 `Safari` 或你的 Chromium 浏览器；在使用 `status(open_folder=true)` 打开新标签页，或 Safari 需回退读取当前标签页 URL 时需要）。
 
 ---
 
@@ -65,8 +69,8 @@ uv sync --frozen
 | `MJ_FOLDER_ID` | `folder_id` | 是 | — | Midjourney Private 目录的 36 位 UUID（取自 `https://www.midjourney.com/folders/<UUID>`） |
 | `MJ_FOLDER_NAME` | `folder_name` | 是 | — | 该 Private 目录在 Midjourney 页面上的精确显示名称 |
 | `MJ_OWNER` | `owner` | 是 | — | 你的 Midjourney 账号名（需与 `Share` 面板中 `you / Owner` 对应的名字及下载文件前缀完全一致） |
-| `MJ_BROWSER_APP` | `browser_app` | 否 | `Comet` | 浏览器应用名，内置支持 `Comet`、`Google Chrome`、`Chrome`、`Brave Browser`、`Microsoft Edge`、`Chromium`、`Vivaldi`、`Arc` |
-| `MJ_BROWSER_BUNDLE_ID` | `browser_bundle_id` | 否 | 按应用名自动匹配 | 若使用其他 Chromium 浏览器或自定义构建，可手动指定 macOS Bundle ID（如 `com.google.Chrome`） |
+| `MJ_BROWSER_APP` | `browser_app` | 否 | `Comet` | 浏览器应用名，内置支持 `Safari`、`Safari Technology Preview`、`Comet`、`Google Chrome`、`Chrome`、`Brave Browser`、`Microsoft Edge`、`Chromium`、`Vivaldi`、`Arc` |
+| `MJ_BROWSER_BUNDLE_ID` | `browser_bundle_id` | 否 | 按应用名自动匹配 | 若使用其他浏览器或自定义构建，可手动指定 macOS Bundle ID（如 `com.apple.Safari`、`com.google.Chrome`） |
 | `MJ_OUTPUT_DIR` | `output_dir` | 否 | `./downloads` | 校验通过后保存原图的目标目录（按 `<output_dir>/<job_id>/01.png`..`04.png` 存放） |
 | `MJ_STATE_DIR` | `state_dir` | 否 | `./.state` | 本地请求账本（`<request_id>.json`）和进程锁（`session.lock`）存放目录 |
 | `MJ_BROWSER_DOWNLOADS_DIR` | `browser_downloads_dir` | 否 | `~/Downloads` | 浏览器默认下载目录（用于抓取刚下载的 PNG 再校验复制到 `MJ_OUTPUT_DIR`） |
@@ -85,13 +89,15 @@ cp config.example.json config.json
   "folder_id": "00000000-0000-4000-8000-000000000000",
   "folder_name": "My-Private-Folder",
   "owner": "your_midjourney_username",
-  "browser_app": "Comet",
+  "browser_app": "Safari",
   "browser_bundle_id": "",
   "output_dir": "./downloads",
   "state_dir": "./.state",
   "browser_downloads_dir": "~/Downloads"
 }
 ```
+
+> 若使用 Comet / Chrome 等 Chromium 系浏览器，将 `"browser_app"` 改为 `"Comet"` 或 `"Google Chrome"` 即可（未配置时默认 `"Comet"`）。
 
 ---
 
@@ -207,8 +213,8 @@ claude mcp add mj-serva \
 核验当前页面是否为配置的 Private 目录及唯一所有者，列出当前可见的任务 ID、输入框状态和拦截项。
 
 - 参数：
-  - `open_folder` (`bool`，默认 `false`)：设为 `true` 时通过 AppleScript 在目标浏览器前景窗口中新建标签页并打开配置的目录 URL。
-- 返回：`owner`、`folder`、`folder_name`、`browser`、`jobs`、`options`、`prompt_empty`、`input_blockers`。
+  - `open_folder` (`bool`，默认 `false`)：设为 `true` 时通过 AppleScript 在目标浏览器前景窗口中新建标签页并打开配置的目录 URL（Safari 若当前无窗口会自动新建窗口）。
+- 返回：`owner`、`folder`、`folder_name`、`browser`、`browser_engine`（`safari` 或 `chromium`）、`jobs`、`options`、`prompt_empty`、`input_blockers`。
 
 ### 2. `imagine`
 
@@ -316,7 +322,7 @@ uv run python client.py imagine '{"text":"A quiet lotus garden in morning mist",
 - **依赖前端英文 UI**：Midjourney 网页改版、控件语义变化或切换非英文界面都可能导致识别中断。
 - **仅支持纯文生图（Raw + Relax + 受控参数白名单）**：支持白名单内的风格档案/情绪板/参考码与画幅参数，但不支持图片附件、图生图、垫图、Vary/Upscale 或 Fast/Turbo 模式。
 - **账号并发边界**：Private 目录无法隔离同一 Midjourney 账号在其他设备或标签页中的并发操作。
-- **浏览器兼容性**：默认在 Comet 上验证；其他 Chromium 系浏览器（Chrome、Brave、Edge、Vivaldi 等）均可通过 `MJ_BROWSER_APP` / `MJ_BROWSER_BUNDLE_ID` 配置，但不同浏览器版本对 AppleScript 新建标签页的细节支持可能略有差异（如遇差异可手动打开目录标签页，不使用 `open_folder=true`）。
+- **浏览器兼容性**：支持 macOS 原生 **Safari**（含 Safari Technology Preview）及 Chromium 系浏览器（Comet、Chrome、Brave、Edge、Vivaldi、Arc 等，通过 `MJ_BROWSER_APP` / `MJ_BROWSER_BUNDLE_ID` 配置）。不同浏览器版本对 AppleScript 新建标签页的细节支持可能略有差异（如遇差异可手动打开目录标签页，不使用 `open_folder=true`）。
 
 ---
 

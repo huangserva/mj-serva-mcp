@@ -3,6 +3,7 @@
   "folder_name": "My-Private-Folder",
   "owner": "your_midjourney_username",
   "browser_app": "Comet",
+  "_browser_app_options": "Safari | Safari Technology Preview | Comet | Google Chrome | Brave Browser | Microsoft Edge | Chromium | Vivaldi | Arc",
   "browser_bundle_id": "",
   "output_dir": "./downloads",
   "state_dir": "./.state",

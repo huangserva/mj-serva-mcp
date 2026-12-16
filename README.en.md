@@ -17,7 +17,7 @@ Most Midjourney automation tools export session cookies/tokens or expose browser
 | Safety Layer | How It Works |
 | --- | --- |
 | **No Credential Extraction** | Never reads, exports, or stores cookies, passwords, tokens, or CAPTCHAs; never enables remote debugging |
-| **Visible UI Only** | Uses macOS Accessibility APIs to inspect and interact with visible controls in your signed-in Chromium browser (defaults to Comet; supports Chrome, Brave, Edge, Vivaldi, etc.) |
+| **Visible UI Only** | Uses macOS Accessibility APIs to inspect and interact with visible controls in your signed-in **Safari** (including Safari Technology Preview) or Chromium browser (defaults to Comet; also supports Chrome, Brave, Edge, Vivaldi, Arc) |
 | **Single Private Folder Lock** | Bound to exactly one configured Midjourney **Private** folder (UUID + exact folder name); aborts immediately if the active URL does not match |
 | **Live Owner Verification** | Before every action, opens the folder's `Share` dialog and verifies the heading `Share “<folder_name>”`, sole member list `[<owner>, "you", "Owner"]`, and `GENERAL ACCESS Private`, then closes the modal (even on failure) |
 | **Relax + Raw + Parameter Whitelist** | Always enforces `--ar <aspect> --raw --relax` and allows only a strict whitelist of trailing flags (`--p`/`--profile`, `--sref`, `--s`/`--stylize`, `--raw`, `--ar`, `--exp`, `--v 9`/`8.2`, `--relax`) with value validation; blocks `--fast`, `--turbo`, unknown `--` flags, `{}` permutations, URLs, image attachments, and control chars |
@@ -32,13 +32,17 @@ Most Midjourney automation tools export session cookies/tokens or expose browser
 
 1. **OS**: macOS (uses `AppKit`, `ApplicationServices`, and `/usr/bin/osascript`).
 2. **Python & `uv`**: Python 3.11+ (3.13 recommended) and [uv](https://docs.astral.sh/uv/).
-3. **Browser**: A Chromium-based browser signed in to `https://www.midjourney.com/` (default: **Comet**; also configurable for **Google Chrome**, **Brave Browser**, **Microsoft Edge**, **Chromium**, **Vivaldi**, **Arc**).
+3. **Browser**: **Safari** (including **Safari Technology Preview**) or a Chromium-based browser signed in to `https://www.midjourney.com/` (default: **Comet**; also configurable for **Google Chrome**, **Brave Browser**, **Microsoft Edge**, **Chromium**, **Vivaldi**, **Arc**).
    - Midjourney's web UI must be in **English** (controls are matched by English labels such as `Share`, `Prompt`, `Download image`, `Rerun`, `Close`).
    - Allow automatic multiple-file downloads for `https://www.midjourney.com` in your browser settings so saving all 4 images isn't interrupted.
+   - **Safari Setup Notes**:
+     - Set `MJ_BROWSER_APP=Safari` (auto-resolves to `com.apple.Safari`; or `Safari Technology Preview` for `com.apple.SafariTechnologyPreview`).
+     - Allow downloads: in `Safari → Settings → Websites → Downloads`, set `midjourney.com` (or `www.midjourney.com`) to **Allow** so PNG downloads are not blocked by confirmation sheets.
+     - Keep your Private folder tab active in Safari, or grant Automation permission and use `status(open_folder=true)` (if Safari has no open document window, it opens a new document window automatically).
    - Create a dedicated **Private** folder on Midjourney and note its UUID (`/folders/<UUID>`), exact display name, and your account username shown in the folder's `Share` dialog.
 4. **macOS Privacy Permissions** (grant to the host app launching the MCP server, e.g., Terminal, iTerm2, Warp, Codex, Claude Code, Antigravity):
    - **Accessibility**: `System Settings → Privacy & Security → Accessibility` — enable your terminal / IDE / MCP host.
-   - **Automation**: `System Settings → Privacy & Security → Automation` — allow the host to control your target browser (needed for `status(open_folder=true)`).
+   - **Automation**: `System Settings → Privacy & Security → Automation` — allow the host to control your target browser (e.g. `Safari` or your Chromium browser; needed for `status(open_folder=true)` and Safari URL fallback if Accessibility `AXURL` is unavailable).
 
 ---
 
@@ -65,8 +69,8 @@ Configuration can be supplied via **environment variables** or a local **`config
 | `MJ_FOLDER_ID` | `folder_id` | Yes | — | 36-character UUID of your Midjourney Private folder |
 | `MJ_FOLDER_NAME` | `folder_name` | Yes | — | Exact display name of that Private folder in Midjourney |
 | `MJ_OWNER` | `owner` | Yes | — | Midjourney username shown as `you / Owner` in the Share dialog and used as download filename prefix |
-| `MJ_BROWSER_APP` | `browser_app` | No | `Comet` | Browser application name (`Comet`, `Google Chrome`, `Chrome`, `Brave Browser`, `Microsoft Edge`, `Chromium`, `Vivaldi`, `Arc`) |
-| `MJ_BROWSER_BUNDLE_ID` | `browser_bundle_id` | No | Auto-resolved for known browsers | Explicit macOS bundle identifier if using another Chromium browser (e.g. `com.google.Chrome`) |
+| `MJ_BROWSER_APP` | `browser_app` | No | `Comet` | Browser application name (`Safari`, `Safari Technology Preview`, `Comet`, `Google Chrome`, `Chrome`, `Brave Browser`, `Microsoft Edge`, `Chromium`, `Vivaldi`, `Arc`) |
+| `MJ_BROWSER_BUNDLE_ID` | `browser_bundle_id` | No | Auto-resolved for known browsers | Explicit macOS bundle identifier if using another browser build (e.g. `com.apple.Safari`, `com.google.Chrome`) |
 | `MJ_OUTPUT_DIR` | `output_dir` | No | `./downloads` | Output directory for verified PNGs (`<output_dir>/<job_id>/01.png`..`04.png`) |
 | `MJ_STATE_DIR` | `state_dir` | No | `./.state` | Local state directory for request ledger (`<request_id>.json`) and `session.lock` |
 | `MJ_BROWSER_DOWNLOADS_DIR` | `browser_downloads_dir` | No | `~/Downloads` | Browser download directory monitored when saving images |
@@ -186,7 +190,7 @@ Add to `~/.gemini/settings.json`:
 Recommended workflow: `status` → `imagine(submit=false)` preflight → `imagine(submit=true)` → `poll(save=true)`.
 
 1. **`status(open_folder: bool = False)`**
-   Verifies the private folder and sole owner, returning visible job IDs, current input options, `prompt_empty`, and `input_blockers`. Set `open_folder=true` to open the configured folder URL in a new browser tab.
+   Verifies the private folder and sole owner, returning `browser_engine` (`safari` or `chromium`), visible job IDs, current input options, `prompt_empty`, and `input_blockers`. Set `open_folder=true` to open the configured folder URL in a new browser tab (or new Safari document window if none is open).
 2. **`imagine(text: str, request_id: str, aspect: str = "4:5", submit: bool = False)`**
    Preflights or submits one Relax + Raw text-to-image job.
    - `text`: Prompt text (10–2000 chars body; no `{`, `}`, `://`, newlines, tabs, `—`, `–`), optionally followed by whitelisted Midjourney parameters at the end.
