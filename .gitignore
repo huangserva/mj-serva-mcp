@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local config & secrets
+config.json
+.env
+.env.*
+
+# Runtime state & downloaded images
+downloads/
+.state/
+output/
+state/
+*.part
+*.tmp
+*.bak
+*.bak-*
+
+# macOS
+.DS_Store

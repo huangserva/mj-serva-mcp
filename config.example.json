@@ -1,0 +1,10 @@
+{
+  "folder_id": "00000000-0000-4000-8000-000000000000",
+  "folder_name": "My-Private-Folder",
+  "owner": "your_midjourney_username",
+  "browser_app": "Comet",
+  "browser_bundle_id": "",
+  "output_dir": "./downloads",
+  "state_dir": "./.state",
+  "browser_downloads_dir": "~/Downloads"
+}
