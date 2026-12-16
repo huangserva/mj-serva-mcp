@@ -1988,6 +1988,257 @@ class SafariSupport(unittest.TestCase):
                 ["Image", "Styles", "Attachments"],
             )
 
+    def test_collapsed_sidebar_folder_header_verification(self):
+        def build_collapsed_web(header_children, extra_body=None):
+            header = _FakeNode("AXGroup", children=header_children)
+            children = [header] + list(extra_body or [])
+            return _FakeNode(
+                "AXWebArea", URL=_FakeNSURL(self.cfg.folder_url), children=children
+            )
+
+        # Positive: Back + AXStaticText(AXValue=folder_name, AXTitle="") + Rename folder + Share
+        share_btn = _FakeNode("AXButton", Title="Share")
+        ok_web = build_collapsed_web(
+            [
+                _FakeNode("AXButton", Title="Back"),
+                _FakeNode("AXStaticText", Title="", Value=TEST_FOLDER_NAME),
+                _FakeNode("AXButton", Title="Rename folder"),
+                share_btn,
+            ]
+        )
+        close_btn = _FakeNode("AXButton", Description="Close")
+        modal_web = _FakeNode(
+            "AXWebArea",
+            URL=_FakeNSURL(self.cfg.folder_url),
+            children=[
+                _FakeNode(
+                    "AXDialog",
+                    children=[
+                        _FakeNode("AXHeading", Title=f"Share “{TEST_FOLDER_NAME}”"),
+                        _FakeNode(
+                            "AXList",
+                            children=[
+                                _FakeNode("AXStaticText", Value=TEST_OWNER),
+                                _FakeNode("AXStaticText", Value="you"),
+                                _FakeNode("AXStaticText", Value="Owner"),
+                            ],
+                        ),
+                        _FakeNode(
+                            "AXButton",
+                            Title="GENERAL ACCESS Private Only people with access",
+                        ),
+                        close_btn,
+                    ],
+                )
+            ],
+        )
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", side_effect=[ok_web, modal_web, ok_web]),
+            patch.object(mj, "press") as press_mock,
+            patch.object(mj.time, "sleep"),
+        ):
+            mj.auth()
+            self.assertEqual([c.args[0] for c in press_mock.call_args_list], [share_btn, close_btn])
+
+        # Negative 1: wrong folder name in header
+        wrong_name_web = build_collapsed_web(
+            [
+                _FakeNode("AXButton", Title="Back"),
+                _FakeNode("AXStaticText", Title="", Value="Other-Folder"),
+                _FakeNode("AXButton", Title="Rename folder"),
+                _FakeNode("AXButton", Title="Share"),
+            ]
+        )
+        # Negative 2: missing Rename folder button
+        no_rename_web = build_collapsed_web(
+            [
+                _FakeNode("AXButton", Title="Back"),
+                _FakeNode("AXStaticText", Title="", Value=TEST_FOLDER_NAME),
+                _FakeNode("AXButton", Title="Share"),
+            ]
+        )
+        # Negative 3: folder_name text only appears in body outside header group
+        body_spoof_web = build_collapsed_web(
+            [
+                _FakeNode("AXButton", Title="Back"),
+                _FakeNode("AXStaticText", Title="", Value="Other-Folder"),
+                _FakeNode("AXButton", Title="Rename folder"),
+                _FakeNode("AXButton", Title="Share"),
+            ],
+            extra_body=[_FakeNode("AXStaticText", Value=TEST_FOLDER_NAME)],
+        )
+        for bad_web in (wrong_name_web, no_rename_web, body_spoof_web):
+            with (
+                patch.object(mj, "a", side_effect=_fake_a),
+                patch.object(mj, "page", return_value=bad_web),
+                patch.object(mj, "press") as press_mock,
+            ):
+                with self.assertRaisesRegex(ValueError, "wrong folder label"):
+                    mj.auth()
+                press_mock.assert_not_called()
+
+    def test_safari_share_modal_axcontentlist_sole_owner_and_rejection(self):
+        def make_main_web():
+            return _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[
+                    _FakeNode(
+                        "AXGroup",
+                        children=[
+                            _FakeNode("AXButton", Title="Back"),
+                            _FakeNode("AXStaticText", Title="", Value=TEST_FOLDER_NAME),
+                            _FakeNode("AXButton", Title="Rename folder"),
+                            _FakeNode("AXButton", Title="Share"),
+                        ],
+                    )
+                ],
+            )
+
+        def run_content_list_case(list_nodes):
+            close_btn = _FakeNode("AXButton", Title="Close", Description="Close")
+            modal = _FakeNode(
+                "AXGroup",
+                Subrole="AXApplicationDialog",
+                Title=f"Share “{TEST_FOLDER_NAME}”",
+                children=[
+                    _FakeNode(
+                        "AXHeading",
+                        Title=f"Share “{TEST_FOLDER_NAME}”",
+                        children=[
+                            _FakeNode("AXStaticText", Value=f"Share “{TEST_FOLDER_NAME}”")
+                        ],
+                    ),
+                    close_btn,
+                    _FakeNode("AXComboBox", Title="Add people by username"),
+                    _FakeNode("AXPopUpButton", Title="Role", Value="Collaborator"),
+                    _FakeNode("AXButton", Title="Add"),
+                    *list_nodes,
+                    _FakeNode("AXStaticText", Value="GENERAL ACCESS"),
+                    _FakeNode(
+                        "AXGroup",
+                        HasPopup=True,
+                        PopupValue="menu",
+                        children=[
+                            _FakeNode(
+                                "AXButton",
+                                Title="GENERAL ACCESS Private Only people you add",
+                            )
+                        ],
+                    ),
+                ],
+            )
+            main_web = make_main_web()
+            modal_web = _FakeNode(
+                "AXWebArea", URL=_FakeNSURL(self.cfg.folder_url), children=[modal]
+            )
+            with (
+                patch.object(mj, "a", side_effect=_fake_a),
+                patch.object(mj, "page", side_effect=[main_web, modal_web, main_web]),
+                patch.object(mj, "press") as press_mock,
+                patch.object(mj.time, "sleep"),
+            ):
+                try:
+                    mj.auth()
+                    return True, press_mock.call_args_list, close_btn
+                except ValueError:
+                    return False, press_mock.call_args_list, close_btn
+
+        # Real Safari WebKit structure: AXGroup(Subrole="AXContentList") with owner in AXLink
+        sole_content_list = _FakeNode(
+            "AXGroup",
+            Subrole="AXContentList",
+            children=[
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode(
+                            "AXGroup",
+                            children=[
+                                _FakeNode(
+                                    "AXLink",
+                                    Title=TEST_OWNER,
+                                    children=[_FakeNode("AXStaticText", Value=TEST_OWNER)],
+                                )
+                            ],
+                        ),
+                        _FakeNode(
+                            "AXGroup",
+                            children=[_FakeNode("AXStaticText", Value="you")],
+                        ),
+                        _FakeNode("AXStaticText", Value="Owner"),
+                    ],
+                )
+            ],
+        )
+        ok, calls, close_btn = run_content_list_case([sole_content_list])
+        self.assertTrue(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+        # Two members inside AXContentList -> MUST REJECT and close modal
+        shared_content_list = _FakeNode(
+            "AXGroup",
+            Subrole="AXContentList",
+            children=[
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value=TEST_OWNER),
+                        _FakeNode("AXStaticText", Value="you"),
+                        _FakeNode("AXStaticText", Value="Owner"),
+                    ],
+                ),
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXStaticText", Value="alice"),
+                        _FakeNode("AXStaticText", Value="Collaborator"),
+                    ],
+                ),
+            ],
+        )
+        ok, calls, close_btn = run_content_list_case([shared_content_list])
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+        # Two AXContentLists in modal (e.g. members + pending) -> MUST REJECT
+        pending_content_list = _FakeNode(
+            "AXGroup",
+            Subrole="AXContentList",
+            children=[
+                _FakeNode("AXStaticText", Value="bob"),
+                _FakeNode("AXStaticText", Value="Pending"),
+            ],
+        )
+        ok, calls, close_btn = run_content_list_case(
+            [sole_content_list, pending_content_list]
+        )
+        self.assertFalse(ok)
+        self.assertIs(calls[-1].args[0], close_btn)
+
+    def test_safari_download_permission_dialog_reports_clear_error(self):
+        dlg = _FakeNode(
+            "AXGroup",
+            Subrole="AXDialog",
+            Title="Do you want to allow downloads on “www.midjourney.com”?",
+            children=[
+                _FakeNode("AXButton", Title="Cancel"),
+                _FakeNode("AXButton", Title="Allow"),
+            ],
+        )
+        win = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            children=[_FakeNode("AXSplitGroup", children=[_FakeNode("AXTabGroup", children=[dlg])])],
+        )
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "window", return_value=win),
+        ):
+            with self.assertRaisesRegex(ValueError, "Allow downloads for www.midjourney.com"):
+                mj.page()
+
 
 if __name__ == "__main__":
     unittest.main()

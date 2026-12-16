@@ -624,11 +624,27 @@ def _select_web_area(candidates, cfg: Config):
     return None
 
 
+def _find_safari_permission_dialog_title(w) -> str:
+    for node in walk(w):
+        if role(node) == "AXGroup" and a(node, "Subrole") == "AXDialog":
+            label = title(node)
+            if label and "midjourney.com" in label.lower():
+                return label
+    return ""
+
+
 def page():
     cfg = get_config()
     w = window()
     if cfg.is_safari:
         web = _select_web_area(list(_iter_web_areas(w)), cfg)
+        if web is None:
+            dlg = _find_safari_permission_dialog_title(w)
+            if dlg:
+                raise ValueError(
+                    f"{cfg.browser_app} dialog blocking page ({dlg}). "
+                    "Allow downloads for www.midjourney.com in Safari Settings -> Websites -> Downloads."
+                )
     else:
         web = next((e for e in walk(w) if role(e) == "AXWebArea"), None)
     if web is None:
@@ -810,6 +826,17 @@ def _safari_verify_modal_without_list(modal, cfg: Config) -> bool:
     return True
 
 
+def _is_member_list_node(e, cfg: Config) -> bool:
+    kind = role(e)
+    if kind == "AXList":
+        return True
+    return (
+        cfg.is_safari
+        and kind == "AXGroup"
+        and a(e, "Subrole") == "AXContentList"
+    )
+
+
 def _has_sole_owner_member_list(shown, cfg: Config) -> bool:
     expected = [cfg.owner, "you", "Owner"]
     if not cfg.is_safari:
@@ -819,7 +846,7 @@ def _has_sole_owner_member_list(shown, cfg: Config) -> bool:
     modal = _find_share_modal_container(shown, cfg)
     if modal is None:
         return False
-    modal_lists = [e for e in walk(modal) if role(e) == "AXList"]
+    modal_lists = [e for e in walk(modal) if _is_member_list_node(e, cfg)]
     if modal_lists:
         return (
             len(modal_lists) == 1
@@ -832,16 +859,66 @@ def _has_sole_owner_member_list(shown, cfg: Config) -> bool:
     return _safari_verify_modal_without_list(modal, cfg)
 
 
-def auth():
-    cfg = get_config()
-    w = view()
-    nodes = list(walk(w))
-    if not any(
+def _has_collapsed_folder_header(nodes, cfg: Config) -> bool:
+    rename_btns = [
+        e for e in nodes if role(e) == "AXButton" and title(e) == "Rename folder"
+    ]
+    share_btns = [e for e in nodes if role(e) == "AXButton" and title(e) == "Share"]
+    if len(rename_btns) != 1 or len(share_btns) != 1:
+        return False
+    rename_btn, share_btn = rename_btns[0], share_btns[0]
+
+    def _matches_header_text(el) -> bool:
+        if role(el) != "AXStaticText":
+            return False
+        val = a(el, "Value")
+        return val is not None and str(val).strip() == cfg.folder_name
+
+    # When AXParent links exist (real AX tree), locate the common header container
+    # holding both "Rename folder" and "Share" without climbing into AXWebArea.
+    cur = a(rename_btn, "Parent")
+    if cur is not None:
+        for _ in range(6):
+            if cur is None or role(cur) in ("AXWebArea", "AXWindow"):
+                return False
+            sub = list(walk(cur))
+            if share_btn in sub:
+                if any(role(n) == "AXTextArea" for n in sub):
+                    return False
+                return any(_matches_header_text(n) for n in sub)
+            cur = a(cur, "Parent")
+        return False
+
+    # Flat node-list fallback (unit tests without Parent wiring): require tight
+    # adjacency around Rename folder / Share and exact AXStaticText AXValue match.
+    idx_rename = nodes.index(rename_btn)
+    idx_share = nodes.index(share_btn)
+    if abs(idx_share - idx_rename) > 8:
+        return False
+    lo = max(0, min(idx_rename, idx_share) - 8)
+    hi = max(idx_rename, idx_share) + 1
+    window_slice = nodes[lo:hi]
+    if any(role(n) == "AXTextArea" for n in window_slice):
+        return False
+    return any(_matches_header_text(n) for n in window_slice)
+
+
+def _has_folder_label(nodes, cfg: Config) -> bool:
+    if any(
         role(e) == "AXLink"
         and _matches_folder_link(title(e), cfg.folder_name)
         and url(e) == cfg.folder_url
         for e in nodes
     ):
+        return True
+    return _has_collapsed_folder_header(nodes, cfg)
+
+
+def auth():
+    cfg = get_config()
+    w = view()
+    nodes = list(walk(w))
+    if not _has_folder_label(nodes, cfg):
         raise ValueError("wrong folder label")
     press(one(nodes, "AXButton", "Share"))
 
