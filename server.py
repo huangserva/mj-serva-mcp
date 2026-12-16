@@ -553,14 +553,186 @@ def set_prompt(el, s):
     time.sleep(0.55)
 
 
-def build(text, aspect):
-    if not 10 <= len(text.strip()) <= 2000 or any(
-        x in text for x in ["--", "{", "}", "://", "\n", "\r", "\t", "\0", "—", "–"]
-    ):
-        raise ValueError("Use plain text without flags or URLs")
-    if aspect not in ("4:5", "3:4", "2:3", "1:1", "3:2", "16:9", "9:16"):
+ALLOWED_ASPECTS = ("4:5", "3:4", "2:3", "1:1", "3:2", "16:9", "9:16", "21:9")
+ALLOWED_VERSIONS = ("9", "8.2")
+FORBIDDEN_FRAGMENTS = ("{", "}", "://", "\n", "\r", "\t", "\0", "—", "–")
+CODE_WEIGHT_RE = re.compile(
+    r"^(?P<code>[A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:::(?P<weight>[0-9]+(?:\.[0-9]+)?))?$"
+)
+INT_RE = re.compile(r"^[0-9]+$")
+FORBIDDEN_SPEED_RE = re.compile(r"\b(?:fast|turbo|draft|stealth)\b", re.IGNORECASE)
+MAX_MULTI_CODES = 10
+FLAG_CANONICAL = {
+    "--p": "profile",
+    "--profile": "profile",
+    "--sref": "sref",
+    "--s": "stylize",
+    "--stylize": "stylize",
+    "--raw": "raw",
+    "--ar": "ar",
+    "--exp": "exp",
+    "--v": "v",
+    "--relax": "relax",
+}
+
+
+def _validate_weighted_codes(flag: str, values: list[str]) -> list[str]:
+    if not 1 <= len(values) <= MAX_MULTI_CODES:
+        raise ValueError(f"{flag} requires 1..{MAX_MULTI_CODES} code(s)")
+    cleaned = []
+    for raw in values:
+        if "--" in raw:
+            raise ValueError(f"Invalid value for {flag}: {raw}")
+        m = CODE_WEIGHT_RE.fullmatch(raw)
+        if not m:
+            raise ValueError(f"Invalid value for {flag}: {raw}")
+        weight = m.group("weight")
+        if weight is not None and not (0 < float(weight) <= 1000):
+            raise ValueError(f"Weight out of range for {flag}: {raw}")
+        cleaned.append(raw)
+    return cleaned
+
+
+def _validate_int_range(flag: str, values: list[str], lo: int, hi: int) -> str:
+    if len(values) != 1 or not INT_RE.fullmatch(values[0]):
+        raise ValueError(f"{flag} requires an integer in {lo}..{hi}")
+    n = int(values[0])
+    if not lo <= n <= hi:
+        raise ValueError(f"{flag} out of range ({lo}..{hi}): {values[0]}")
+    return str(n)
+
+
+def parse_prompt(text: str, aspect: str) -> dict:
+    if not isinstance(text, str) or any(x in text for x in FORBIDDEN_FRAGMENTS):
+        raise ValueError(
+            "Use plain text with whitelisted parameters only; no URLs or control chars"
+        )
+    if aspect not in ALLOWED_ASPECTS:
         raise ValueError("Invalid aspect")
-    return f"{text.strip()} --ar {aspect} --raw --relax"
+    stripped = text.strip()
+    if not stripped or len(stripped) > 2000:
+        raise ValueError("Prompt length must be 10..2000 characters")
+
+    idx = stripped.find("--")
+    if idx == -1:
+        body = stripped
+        flags_part = ""
+    else:
+        if idx == 0 or not stripped[idx - 1].isspace():
+            raise ValueError(
+                "Parameters must follow prompt text separated by whitespace"
+            )
+        body = stripped[:idx].strip()
+        flags_part = stripped[idx:].strip()
+
+    if not 10 <= len(body) <= 2000:
+        raise ValueError("Prompt text before parameters must be 10..2000 characters")
+
+    effective_aspect = aspect
+    used: set[str] = set()
+    extra_parts: list[str] = []
+
+    if flags_part:
+        tokens = flags_part.split()
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if not tok.startswith("--") or tok.startswith("---"):
+                raise ValueError(f"Unexpected token in parameters: {tok}")
+            canonical = FLAG_CANONICAL.get(tok)
+            if canonical is None:
+                raise ValueError(f"Disallowed parameter: {tok}")
+            if canonical in used:
+                raise ValueError(f"Duplicate parameter: {tok}")
+            used.add(canonical)
+            i += 1
+            vals: list[str] = []
+            while i < len(tokens) and not tokens[i].startswith("--"):
+                vals.append(tokens[i])
+                i += 1
+
+            if canonical in ("profile", "sref"):
+                checked = _validate_weighted_codes(tok, vals)
+                extra_parts.extend([tok, *checked])
+            elif canonical == "stylize":
+                val = _validate_int_range(tok, vals, 0, 1000)
+                extra_parts.extend([tok, val])
+            elif canonical == "exp":
+                val = _validate_int_range(tok, vals, 0, 100)
+                extra_parts.extend([tok, val])
+            elif canonical == "v":
+                if len(vals) != 1 or vals[0] not in ALLOWED_VERSIONS:
+                    raise ValueError(
+                        f"Invalid --v value (allowed: {', '.join(ALLOWED_VERSIONS)})"
+                    )
+                extra_parts.extend([tok, vals[0]])
+            elif canonical == "ar":
+                if len(vals) != 1 or vals[0] not in ALLOWED_ASPECTS:
+                    raise ValueError("Invalid aspect")
+                effective_aspect = vals[0]
+            elif canonical in ("raw", "relax"):
+                if vals:
+                    raise ValueError(f"{tok} does not take a value")
+
+    parts = [body, *extra_parts, "--ar", effective_aspect, "--raw", "--relax"]
+    return {
+        "body": body,
+        "aspect": effective_aspect,
+        "used": frozenset(used),
+        "line": " ".join(parts),
+    }
+
+
+def build(text, aspect):
+    return parse_prompt(text, aspect)["line"]
+
+
+def verify_post_fill(values: list[str], parsed: dict) -> bool:
+    used = parsed["used"]
+    effective_aspect = parsed["aspect"]
+
+    def group(name: str) -> list[str]:
+        return [v for v in values if v == name or v.startswith(name + " ·")]
+
+    if group("Image") != [f"Image · {effective_aspect}"]:
+        return False
+    if group("Attachments") != ["Attachments"]:
+        return False
+
+    styles = group("Styles")
+    if len(styles) != 1:
+        return False
+    if styles[0] != "Styles" and not (
+        ({"sref", "profile"} & used) and styles[0].startswith("Styles · ")
+    ):
+        return False
+
+    pers = group("Personalization")
+    if len(pers) != 1:
+        return False
+    if pers[0] != "Personalization" and not (
+        ({"profile", "stylize"} & used) and pers[0].startswith("Personalization · ")
+    ):
+        return False
+
+    settings = group("Settings")
+    if len(settings) != 1:
+        return False
+    if not ({"stylize", "exp", "v"} & used):
+        if settings[0] != "Settings · raw · Relax":
+            return False
+    else:
+        parts = [p.strip() for p in settings[0].split(" · ")]
+        items = parts[1:]
+        if (
+            parts[0] != "Settings"
+            or "raw" not in items
+            or "Relax" not in items
+            or any(FORBIDDEN_SPEED_RE.search(item) for item in items)
+        ):
+            return False
+
+    return True
 
 
 def input_blockers(draft, values):
@@ -595,10 +767,12 @@ def prepare(text, aspect):
 def imagine(
     text: str, request_id: str, aspect: str = "4:5", submit: bool = False
 ) -> dict:
-    """Preflight a text-to-image prompt in the private folder. submit=true sends ONE Relax job. Reuse request_id for safe retries."""
+    """Preflight a text-to-image prompt in the private folder (supports whitelisted --p/--profile/--sref/--s/--stylize/--raw/--ar/--exp/--v 9|8.2; aspect includes 21:9). submit=true sends ONE Relax job. Reuse request_id for safe retries."""
     cfg = get_config()
     path = ledger(request_id)
-    line = build(text, aspect)
+    parsed = parse_prompt(text, aspect)
+    line = parsed["line"]
+    effective_aspect = parsed["aspect"]
     digest = hashlib.sha256(line.encode()).hexdigest()
     if path.exists():
         rec = json.loads(path.read_text())
@@ -610,17 +784,11 @@ def imagine(
     armed = False
     try:
         values = opts(now)
-        if not {
-            "Image · " + aspect,
-            "Settings · raw · Relax",
-            "Attachments",
-            "Styles",
-            "Personalization",
-        }.issubset(values):
+        if not verify_post_fill(values, parsed):
             raise ValueError(
                 "Could not verify image mode, Raw, aspect, Relax and clean input"
             )
-        upto = now.index(one(now, "AXPopUpButton", "Image · " + aspect))
+        upto = now.index(one(now, "AXPopUpButton", "Image · " + effective_aspect))
         send = one(now[now.index(field) + 1 : upto], "AXButton", "")
         if not a(send, "Enabled") or "group-button" not in (
             a(send, "DOMClassList") or []
@@ -639,9 +807,9 @@ def imagine(
             "digest": digest,
             "status": "pending",
             "previous": list(jobs(now)),
-            "prefix": text.strip()[:72],
+            "prefix": parsed["body"][:72],
             "created": time.time(),
-            "aspect": aspect,
+            "aspect": effective_aspect,
         }
         if any(
             json.loads(p.read_text())["status"] == "pending"

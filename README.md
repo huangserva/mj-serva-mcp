@@ -20,8 +20,8 @@
 | **只操作可见界面** | 通过 macOS Accessibility 树读取和点击已登录浏览器（默认 Comet，也支持 Chrome 等 Chromium 浏览器）中的可见控件 |
 | **单目录强隔离** | 必须绑定**一个**指定的 Midjourney **Private** 目录（UUID + 目录名），页面 URL 偏离立即中止 |
 | **实时所有者核验** | 每次敏感操作前打开目录的 `Share` 面板，核验标题 `Share “<目录名>”`、成员列表精确为 `[<owner>, "you", "Owner"]` 且访问权限为 `GENERAL ACCESS Private`，核验后立即关闭弹窗（失败也会关闭） |
-| **只用 Relax + Raw** | 强制拼装 `--ar <aspect> --raw --relax`，拒绝在提示词中夹带 `--` 参数、`{}` 排列、URL 或换行符，防止误消耗 Fast/Turbo 额度或批量触发 |
-| **默认试填不提交** | `imagine` 默认 `submit=false`：仅试填并校验页面解析出 `Image · <aspect>`、`Settings · raw · Relax` 与干净输入状态，随后自动清空提示词 |
+| **只用 Relax + Raw + 白名单参数** | 强制拼装 `--ar <aspect> --raw --relax`，仅放行受控白名单参数（`--p`/`--profile`、`--sref`、`--s`/`--stylize`、`--raw`、`--ar`、`--exp`、`--v 9`/`8.2`、`--relax`）并逐项校验取值；一律拦截 `--fast`、`--turbo`、未知 `--` 参数、`{}` 排列、URL、图片附件及控制字符 |
+| **默认试填不提交** | `imagine` 默认 `submit=false`：仅试填并校验页面解析出 `Image · <aspect>`、含 `raw` 与 `Relax`（且无 Fast/Turbo）的 `Settings` 以及干净 `Attachments`，随后自动清空提示词 |
 | **保护用户草稿** | 若输入框非空，或已有附件/参考图/风格/个性化/Fast/Turbo 设置，立即中止且不写入任何内容 |
 | **防重复出图** | 使用进程文件锁（`session.lock`）串行化调用，并用 `request_id` 本地账本记录摘要与状态：同 `request_id` 重试直接幂等返回，存在 `pending` 任务时禁止提交新任务 |
 | **安全下载校验** | `download` 仅允许下载本机账本已登记且当前目录可见的任务；校验下载文件属主前缀、PNG 文件头/尾（`IEND`）和最小体积，拒绝符号链接和覆盖不一致文件 |
@@ -212,13 +212,34 @@ claude mcp add mj-serva \
 
 ### 2. `imagine`
 
-校验并在指定 Private 目录提交一次纯文生图（`--ar <aspect> --raw --relax`）。
+校验并在指定 Private 目录提交一次纯文生图（始终强制 `--ar <aspect> --raw --relax`）。
 
 - 参数：
-  - `text` (`str`，必填)：纯文本提示词（10–2000 字符，禁止包含 `--`、`{`、`}`、`://`、换行、制表符、`—`、`–`）。
+  - `text` (`str`，必填)：提示词（正文 10–2000 字符，禁止包含 `{`、`}`、`://`、换行、制表符、`—`、`–`），末尾仅允许追加下方白名单参数。
   - `request_id` (`str`，必填)：唯一请求编号（正则 `[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`），用于幂等防重复。重试时沿用原编号，不要换号重发。
-  - `aspect` (`str`，默认 `"4:5"`)：允许值为 `"4:5"`、`"3:4"`、`"2:3"`、`"1:1"`、`"3:2"`、`"16:9"`、`"9:16"`。
+  - `aspect` (`str`，默认 `"4:5"`)：允许值为 `"4:5"`、`"3:4"`、`"2:3"`、`"1:1"`、`"3:2"`、`"16:9"`、`"9:16"`、`"21:9"`（若 `text` 末尾显式传入合法 `--ar`，以 `--ar` 为准且不重复拼接）。
   - `submit` (`bool`，默认 `false`)：`false` 仅试填并验证参数识别结果，随后清空输入框；只有明确传 `true` 时才会写入账本并点击发送。
+
+#### 允许的 Midjourney 参数白名单
+
+仅允许在 `text` 末尾（以空格分隔）附带以下参数，并严格校验取值；**其他一切 `--` 参数（尤其是 `--fast`、`--turbo`、`--draft`、`--stealth`、`--repeat`、`--iw`、`--cref`、`--sw`、`--sv` 等）一律拦截**，且最终输出始终强制带 `--raw --relax`：
+
+| 参数 | 允许取值 | 说明 |
+| --- | --- | --- |
+| `--p <代码>` / `--profile <代码>` | 1–10 个代码（字母/数字/`_`/`-`，最长 64 字符，可选 `::权重`，权重 `0 < w <= 1000`） | 个性化档案或情绪板代码，不支持 URL |
+| `--sref <数字或代码>` | 1–10 个数字或代码（同上，可选 `::权重`，权重 `0 < w <= 1000`） | 风格参考码，不支持图片 URL |
+| `--s <0-1000>` / `--stylize <0-1000>` | 整数 `0..1000` | 风格化强度 |
+| `--raw` | 无取值 | Raw 模式（默认已自动附加，不重复拼接） |
+| `--ar <画幅>` | `4:5`、`3:4`、`2:3`、`1:1`、`3:2`、`16:9`、`9:16`、`21:9` | 画幅比例（覆盖默认 `aspect` 参数） |
+| `--exp <0-100>` | 整数 `0..100` | Experimental 美学张力 |
+| `--v <版本>` | `9` 或 `8.2` | 模型版本 |
+| `--relax` | 无取值 | Relax 速度模式（默认已强制附加，禁止任何非 Relax 速度参数） |
+
+试填示例（不提交）：
+
+```sh
+uv run python client.py imagine '{"text":"A cinematic obsidian monolith in mist --ar 21:9 --raw --p abc1234::1 def5678::2 --sref 1234567890::2 --s 220 --exp 15 --v 9","request_id":"demo-02","submit":false}'
+```
 
 ### 3. `poll`
 
@@ -293,7 +314,7 @@ uv run python client.py imagine '{"text":"A quiet lotus garden in morning mist",
 
 - **仅支持 macOS**：依赖 macOS Accessibility API 与 AppleScript。
 - **依赖前端英文 UI**：Midjourney 网页改版、控件语义变化或切换非英文界面都可能导致识别中断。
-- **仅支持纯文生图（Raw + Relax）**：不支持图生图、垫图、Vary/Upscale 或 Fast/Turbo 模式。
+- **仅支持纯文生图（Raw + Relax + 受控参数白名单）**：支持白名单内的风格档案/情绪板/参考码与画幅参数，但不支持图片附件、图生图、垫图、Vary/Upscale 或 Fast/Turbo 模式。
 - **账号并发边界**：Private 目录无法隔离同一 Midjourney 账号在其他设备或标签页中的并发操作。
 - **浏览器兼容性**：默认在 Comet 上验证；其他 Chromium 系浏览器（Chrome、Brave、Edge、Vivaldi 等）均可通过 `MJ_BROWSER_APP` / `MJ_BROWSER_BUNDLE_ID` 配置，但不同浏览器版本对 AppleScript 新建标签页的细节支持可能略有差异（如遇差异可手动打开目录标签页，不使用 `open_folder=true`）。
 

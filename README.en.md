@@ -20,8 +20,8 @@ Most Midjourney automation tools export session cookies/tokens or expose browser
 | **Visible UI Only** | Uses macOS Accessibility APIs to inspect and interact with visible controls in your signed-in Chromium browser (defaults to Comet; supports Chrome, Brave, Edge, Vivaldi, etc.) |
 | **Single Private Folder Lock** | Bound to exactly one configured Midjourney **Private** folder (UUID + exact folder name); aborts immediately if the active URL does not match |
 | **Live Owner Verification** | Before every action, opens the folder's `Share` dialog and verifies the heading `Share “<folder_name>”`, sole member list `[<owner>, "you", "Owner"]`, and `GENERAL ACCESS Private`, then closes the modal (even on failure) |
-| **Relax + Raw Only** | Always appends `--ar <aspect> --raw --relax` and blocks prompts containing `--`, `{`, `}`, `://`, control characters, or en/em dashes to prevent accidental Fast/Turbo usage or permutation bursts |
-| **Dry-Run by Default** | `imagine` defaults to `submit=false`: prefills the prompt, confirms Midjourney parsed `Image · <aspect>`, `Settings · raw · Relax`, and clean attachments/styles/personalization, then clears the prompt |
+| **Relax + Raw + Parameter Whitelist** | Always enforces `--ar <aspect> --raw --relax` and allows only a strict whitelist of trailing flags (`--p`/`--profile`, `--sref`, `--s`/`--stylize`, `--raw`, `--ar`, `--exp`, `--v 9`/`8.2`, `--relax`) with value validation; blocks `--fast`, `--turbo`, unknown `--` flags, `{}` permutations, URLs, image attachments, and control chars |
+| **Dry-Run by Default** | `imagine` defaults to `submit=false`: prefills the prompt, confirms Midjourney parsed `Image · <aspect>`, `Settings` with `raw` + `Relax` (never Fast/Turbo), and clean `Attachments`, then clears the prompt |
 | **Draft Protection** | Refuses to write if the prompt box is non-empty or if any image attachment, style, personalization, or Fast/Turbo setting is active |
 | **Duplicate Prevention** | Uses an exclusive process file lock (`session.lock`) and per-request ledger (`<request_id>.json`): duplicate `request_id` retries return idempotently, and new submissions are blocked while any request is still `pending` |
 | **Verified Downloads** | `download` only saves jobs recorded in the local ledger and visible in the configured folder; verifies owner filename prefix, PNG magic header/`IEND` trailer, minimum size, no symlinks, and atomic `.part` staging |
@@ -189,10 +189,25 @@ Recommended workflow: `status` → `imagine(submit=false)` preflight → `imagin
    Verifies the private folder and sole owner, returning visible job IDs, current input options, `prompt_empty`, and `input_blockers`. Set `open_folder=true` to open the configured folder URL in a new browser tab.
 2. **`imagine(text: str, request_id: str, aspect: str = "4:5", submit: bool = False)`**
    Preflights or submits one Relax + Raw text-to-image job.
-   - `text`: Plain text prompt (10–2000 chars; no `--`, `{`, `}`, `://`, newlines, tabs, `—`, `–`).
+   - `text`: Prompt text (10–2000 chars body; no `{`, `}`, `://`, newlines, tabs, `—`, `–`), optionally followed by whitelisted Midjourney parameters at the end.
    - `request_id`: Idempotency key matching `[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`. Reuse the same ID when retrying.
-   - `aspect`: One of `4:5`, `3:4`, `2:3`, `1:1`, `3:2`, `16:9`, `9:16`.
+   - `aspect`: One of `4:5`, `3:4`, `2:3`, `1:1`, `3:2`, `16:9`, `9:16`, `21:9` (a valid `--ar` in `text` overrides the default `aspect` without duplicating `--ar`).
    - `submit`: Defaults to `false` (preflight + clear prompt). Set `true` to record in ledger and submit once.
+
+### Allowed Midjourney Parameter Whitelist
+
+Only the following trailing parameters are accepted (and validated) in `text`. **All other `--` flags — especially `--fast`, `--turbo`, `--draft`, `--stealth`, `--repeat`, `--iw`, `--cref`, `--sw`, `--sv`, and unknown flags — are blocked**, and `--raw --relax` is always enforced:
+
+| Parameter | Allowed Values | Notes |
+| --- | --- | --- |
+| `--p <code>` / `--profile <code>` | 1–10 alphanumeric/`_`/`-` codes (max 64 chars each; optional `::weight` with `0 < w <= 1000`) | Personalization profiles and moodboard codes; URLs are rejected |
+| `--sref <num_or_code>` | 1–10 numeric or alphanumeric codes (same format and optional `::weight`) | Style reference codes; image URLs are rejected |
+| `--s <0-1000>` / `--stylize <0-1000>` | Integer `0..1000` | Stylization strength |
+| `--raw` | No value | Raw mode (always enforced once) |
+| `--ar <ratio>` | `4:5`, `3:4`, `2:3`, `1:1`, `3:2`, `16:9`, `9:16`, `21:9` | Aspect ratio |
+| `--exp <0-100>` | Integer `0..100` | Experimental aesthetics |
+| `--v <version>` | `9` or `8.2` | Midjourney model version |
+| `--relax` | No value | Relax speed mode (always enforced; all other speed flags are blocked) |
 3. **`poll(request_id: str, wait_seconds: int = 0, save: bool = False)`**
    Polls an existing request (0–40 seconds per call) without ever resubmitting. When `save=true` and complete, downloads all 4 original PNGs and returns paths + dimensions + SHA-256 digests.
 4. **`download(job: str, index: int = 0)`**
@@ -229,7 +244,7 @@ uv run python client.py imagine '{"text":"A quiet lotus garden in morning mist",
 
 - **macOS only** (relies on Accessibility APIs and AppleScript).
 - **UI-dependent**: Midjourney web layout changes or non-English UI labels can break element detection.
-- **Text-to-image (Raw + Relax) only**: Does not support image prompts, attachments, styles, personalization, upscaling/variations, or Fast/Turbo modes.
+- **Text-to-image (Raw + Relax + whitelisted flags) only**: Supports whitelisted personalization/moodboard/sref/stylize/exp/version/aspect flags, but does not support image attachments, image prompts, upscaling/variations, or Fast/Turbo modes.
 - **Shared session boundary**: A Private folder does not isolate concurrent activity from other sessions logged into the same Midjourney account.
 
 ---

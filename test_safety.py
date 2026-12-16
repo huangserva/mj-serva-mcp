@@ -231,16 +231,262 @@ class Safety(unittest.TestCase):
     def test_unsafe_input(self):
         for arg in (
             "a flower --fast",
+            "a quiet garden --turbo",
+            "a quiet garden --draft",
+            "a quiet garden --stealth",
+            "a quiet garden --p abc1234 --fast",
+            "a quiet garden --sref 123456 --turbo",
             "garden --repeat 5",
+            "a quiet garden --unknown 1",
+            "a quiet garden --sw 100",
+            "a quiet garden --sv 4",
+            "a quiet garden --iw 2",
+            "a quiet garden --cref abc1234",
+            "a quiet garden --version 9",
+            "a quiet garden --style raw",
+            "a quiet garden --thinking",
+            "a quiet garden --FAST",
+            "a quiet garden ---fast",
+            "a quiet garden --",
+            "a quiet garden —fast",
+            "a quiet garden –turbo",
+            "a quiet garden--p abc1234",
+            "--p abc1234 --ar 21:9",
+            "short --p abc1234",
             "crop {a,b}",
             "flowers\n--turbo",
             "https://x.invalid",
         ):
-            with self.assertRaises(ValueError):
-                mj.build(arg, "4:5")
+            with self.subTest(arg=arg):
+                with self.assertRaises(ValueError):
+                    mj.build(arg, "4:5")
         self.assertTrue(mj.build("a quiet garden", "4:5").endswith("--raw --relax"))
         with self.assertRaises(ValueError):
             mj.ledger("../test")
+
+    def test_whitelisted_parameters_allowed(self):
+        for aspect in ("4:5", "3:4", "2:3", "1:1", "3:2", "16:9", "9:16", "21:9"):
+            with self.subTest(aspect=aspect):
+                line = mj.build("A quiet lotus garden", aspect)
+                self.assertEqual(
+                    line, f"A quiet lotus garden --ar {aspect} --raw --relax"
+                )
+
+        full = mj.build(
+            "A cinematic obsidian monolith in mist "
+            "--ar 21:9 --raw --p abc1234::1 def5678::2 "
+            "--sref 1234567890::2 2345678901::0.5 --s 220 --exp 15 --v 9",
+            "4:5",
+        )
+        self.assertEqual(
+            full,
+            "A cinematic obsidian monolith in mist "
+            "--p abc1234::1 def5678::2 --sref 1234567890::2 2345678901::0.5 "
+            "--s 220 --exp 15 --v 9 --ar 21:9 --raw --relax",
+        )
+
+        alt = mj.build(
+            "A quiet lotus garden --profile prof01 mb02 --sref style_code_1 "
+            "--stylize 1000 --exp 0 --v 8.2 --relax",
+            "4:5",
+        )
+        self.assertEqual(
+            alt,
+            "A quiet lotus garden --profile prof01 mb02 --sref style_code_1 "
+            "--stylize 1000 --exp 0 --v 8.2 --ar 4:5 --raw --relax",
+        )
+
+        bounds = mj.build("A quiet lotus garden --s 0 --exp 100", "21:9")
+        self.assertEqual(
+            bounds, "A quiet lotus garden --s 0 --exp 100 --ar 21:9 --raw --relax"
+        )
+
+        parsed = mj.parse_prompt("A quiet lotus garden --p abc1234 --ar 21:9", "4:5")
+        self.assertEqual(parsed["body"], "A quiet lotus garden")
+        self.assertEqual(parsed["aspect"], "21:9")
+
+    def test_parameter_value_validation(self):
+        bad_cases = (
+            ("A quiet lotus garden --s -1", "4:5"),
+            ("A quiet lotus garden --s 1001", "4:5"),
+            ("A quiet lotus garden --s 100.5", "4:5"),
+            ("A quiet lotus garden --s abc", "4:5"),
+            ("A quiet lotus garden --s", "4:5"),
+            ("A quiet lotus garden --stylize 1001", "4:5"),
+            ("A quiet lotus garden --stylize -5", "4:5"),
+            ("A quiet lotus garden --exp -1", "4:5"),
+            ("A quiet lotus garden --exp 101", "4:5"),
+            ("A quiet lotus garden --exp 10.5", "4:5"),
+            ("A quiet lotus garden --exp high", "4:5"),
+            ("A quiet lotus garden --exp", "4:5"),
+            ("A quiet lotus garden --v 7", "4:5"),
+            ("A quiet lotus garden --v 8", "4:5"),
+            ("A quiet lotus garden --v 8.1", "4:5"),
+            ("A quiet lotus garden --v 9.0", "4:5"),
+            ("A quiet lotus garden --v 10", "4:5"),
+            ("A quiet lotus garden --v niji", "4:5"),
+            ("A quiet lotus garden --v", "4:5"),
+            ("A quiet lotus garden --ar 4:3", "4:5"),
+            ("A quiet lotus garden --ar 5:4", "4:5"),
+            ("A quiet lotus garden --ar", "4:5"),
+            ("A quiet lotus garden", "4:3"),
+            ("A quiet lotus garden --ar 21:9", "4:3"),
+            ("A quiet lotus garden --p", "4:5"),
+            ("A quiet lotus garden --profile", "4:5"),
+            ("A quiet lotus garden --sref", "4:5"),
+            ("A quiet lotus garden --sref https://example.com/a.png", "4:5"),
+            ("A quiet lotus garden --sref example.com/a.png", "4:5"),
+            ("A quiet lotus garden --p https://example.com/a.png", "4:5"),
+            ("A quiet lotus garden --sref 123456::0", "4:5"),
+            ("A quiet lotus garden --sref 123456::-2", "4:5"),
+            ("A quiet lotus garden --sref 123456::1001", "4:5"),
+            ("A quiet lotus garden --sref 123456::abc", "4:5"),
+            ("A quiet lotus garden --sref 123456::", "4:5"),
+            ("A quiet lotus garden --sref ::2", "4:5"),
+            ("A quiet lotus garden --p abc--fast", "4:5"),
+            ("A quiet lotus garden --sref 123--turbo", "4:5"),
+            ("A quiet lotus garden --p -abc", "4:5"),
+            ("A quiet lotus garden --sref " + " ".join(str(i) for i in range(11)), "4:5"),
+            ("A quiet lotus garden --raw true", "4:5"),
+            ("A quiet lotus garden --relax fast", "4:5"),
+            ("A quiet lotus garden --s 100 --stylize 200", "4:5"),
+            ("A quiet lotus garden --p abc1234 --profile def5678", "4:5"),
+            ("A quiet lotus garden --ar 16:9 --ar 21:9", "4:5"),
+            ("A quiet lotus garden --v 9 --v 8.2", "4:5"),
+            ("A quiet lotus garden --raw --raw", "4:5"),
+        )
+        for text, aspect in bad_cases:
+            with self.subTest(text=text, aspect=aspect):
+                with self.assertRaises(ValueError):
+                    mj.build(text, aspect)
+
+    def test_post_fill_guard_with_whitelisted_params_and_21_9(self):
+        text = "A cinematic dark ocean horizon --ar 21:9 --p abc1234 --sref 123456::2 --s 200 --exp 15 --v 9"
+        parsed = mj.parse_prompt(text, "4:5")
+        line = parsed["line"]
+        field, send, aspect_btn = "field", "send", "aspect"
+        nodes = [field, send, aspect_btn]
+        attrs = {"Enabled": True, "DOMClassList": ["group-button"]}
+        before = [
+            "Image",
+            "Attachments",
+            "Styles",
+            "Personalization",
+            "Settings · Relax",
+        ]
+        good_after = [
+            "Image · 21:9",
+            "Attachments",
+            "Styles · 1",
+            "Personalization · 1",
+            "Settings · v9 · raw · Relax",
+        ]
+        bad_afters = (
+            [
+                "Image · 21:9",
+                "Attachments · Image",
+                "Styles · 1",
+                "Personalization · 1",
+                "Settings · v9 · raw · Relax",
+            ],
+            [
+                "Image · 21:9",
+                "Attachments",
+                "Styles · 1",
+                "Personalization · 1",
+                "Settings · v9 · raw · Fast",
+            ],
+            [
+                "Image · 21:9",
+                "Attachments",
+                "Styles · 1",
+                "Personalization · 1",
+                "Settings · v9 · raw · Turbo",
+            ],
+            [
+                "Image · 21:9",
+                "Attachments",
+                "Styles · 1",
+                "Personalization · 1",
+                "Settings · v9 · Relax",
+            ],
+            [
+                "Image · 4:5",
+                "Attachments",
+                "Styles · 1",
+                "Personalization · 1",
+                "Settings · v9 · raw · Relax",
+            ],
+        )
+        for after in (good_after, *bad_afters):
+            with (
+                self.subTest(after=after),
+                patch.object(mj, "auth", return_value=nodes),
+                patch.object(
+                    mj,
+                    "one",
+                    side_effect=lambda ns, kind, label: {
+                        "Prompt": field,
+                        "Image · 21:9": aspect_btn,
+                        "": send,
+                    }[label],
+                ),
+                patch.object(
+                    mj,
+                    "a",
+                    side_effect=lambda el, key: attrs.get(
+                        key, line if write.called else ""
+                    ),
+                ),
+                patch.object(mj, "opts", side_effect=[before, after]),
+                patch.object(mj, "set_prompt") as write,
+                patch.object(mj, "view", return_value=nodes),
+                patch.object(mj, "walk", return_value=nodes),
+                patch.object(mj, "page", return_value="web"),
+                patch.object(mj, "url", return_value=self.cfg.folder_url),
+                patch.object(mj, "press") as press,
+                patch.object(mj, "ledger") as ledger,
+            ):
+                ledger.return_value.exists.return_value = False
+                if after is good_after:
+                    result = mj.imagine.__wrapped__(text, "test-21-9", submit=False)
+                    self.assertTrue(result["ready"])
+                    self.assertFalse(result["submitted"])
+                    self.assertEqual(result["owner"], TEST_OWNER)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Could not verify"):
+                        mj.imagine.__wrapped__(text, "test-21-9", submit=False)
+                self.assertEqual(
+                    [c.args for c in write.call_args_list], [(field, line), (field, "")]
+                )
+                press.assert_not_called()
+                ledger.return_value.open.assert_not_called()
+
+        plain_parsed = mj.parse_prompt("A quiet lotus garden", "4:5")
+        self.assertFalse(
+            mj.verify_post_fill(
+                [
+                    "Image · 4:5",
+                    "Attachments",
+                    "Styles · 1",
+                    "Personalization",
+                    "Settings · raw · Relax",
+                ],
+                plain_parsed,
+            )
+        )
+        self.assertFalse(
+            mj.verify_post_fill(
+                [
+                    "Image · 4:5",
+                    "Attachments",
+                    "Styles",
+                    "Personalization · 1",
+                    "Settings · raw · Relax",
+                ],
+                plain_parsed,
+            )
+        )
 
     def test_wrong_url(self):
         for wrong in (
