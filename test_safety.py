@@ -1,10 +1,14 @@
 """Offline safety tests: no real account, browser actions, or submissions."""
 
+import hashlib
 import json
+import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -2238,6 +2242,364 @@ class SafariSupport(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "Allow downloads for www.midjourney.com"):
                 mj.page()
+
+    def test_auto_allow_safari_downloads_config_defaults_and_validation(self):
+        example = json.loads(
+            (Path(mj.__file__).resolve().parent / "config.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIs(example["auto_allow_safari_downloads"], False)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "config.json").write_text(
+                json.dumps(
+                    {
+                        "folder_id": TEST_FOLDER_ID,
+                        "folder_name": TEST_FOLDER_NAME,
+                        "owner": TEST_OWNER,
+                        "browser_app": "Safari",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg_default = mj.load_config(env={}, root=root)
+            self.assertFalse(cfg_default.auto_allow_safari_downloads)
+
+            cfg_env_true = mj.load_config(
+                env={"MJ_AUTO_ALLOW_SAFARI_DOWNLOADS": "true"}, root=root
+            )
+            self.assertTrue(cfg_env_true.auto_allow_safari_downloads)
+
+            (root / "config.json").write_text(
+                json.dumps(
+                    {
+                        "folder_id": TEST_FOLDER_ID,
+                        "folder_name": TEST_FOLDER_NAME,
+                        "owner": TEST_OWNER,
+                        "browser_app": "Safari",
+                        "auto_allow_safari_downloads": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg_json_true = mj.load_config(env={}, root=root)
+            self.assertTrue(cfg_json_true.auto_allow_safari_downloads)
+
+            cfg_env_false = mj.load_config(
+                env={"MJ_AUTO_ALLOW_SAFARI_DOWNLOADS": "false"}, root=root
+            )
+            self.assertFalse(cfg_env_false.auto_allow_safari_downloads)
+
+            with self.assertRaises(mj.ConfigError):
+                mj.load_config(
+                    env={"MJ_AUTO_ALLOW_SAFARI_DOWNLOADS": "always"}, root=root
+                )
+
+    def test_auto_allow_safari_download_dialog_matches_strictly_and_blocks_adversarial(
+        self,
+    ):
+        safari_cfg = mj.Config(
+            folder_id=TEST_FOLDER_ID,
+            folder_name=TEST_FOLDER_NAME,
+            owner=TEST_OWNER,
+            browser_app="Safari",
+            browser_bundle_id="com.apple.Safari",
+            output_dir=self.base / "out",
+            state_dir=self.base / "state",
+            browser_downloads_dir=self.base / "browser-downloads",
+            auto_allow_safari_downloads=True,
+        )
+        mj.set_config(safari_cfg)
+
+        # 1. Chinese AXSheet with nested AXDialog wrapping same 允许 button -> allowed & deduplicated
+        allow_zh = _FakeNode("AXButton", Title="允许", Enabled=True)
+        cancel_zh = _FakeNode("AXButton", Title="取消", Enabled=True)
+        inner_dlg = _FakeNode(
+            "AXGroup",
+            Subrole="AXDialog",
+            children=[
+                _FakeNode(
+                    "AXStaticText",
+                    Value="你要允许“www.midjourney.com”上的下载吗？",
+                ),
+                cancel_zh,
+                allow_zh,
+            ],
+        )
+        sheet_zh = _FakeNode("AXSheet", children=[inner_dlg])
+        tab_group = _FakeNode("AXTabGroup", children=[sheet_zh])
+        win = _FakeNode(
+            "AXWindow",
+            Subrole="AXStandardWindow",
+            children=[_FakeNode("AXSplitGroup", children=[tab_group])],
+        )
+        web_area = _FakeNode("AXWebArea", URL=safari_cfg.folder_url)
+
+        def press_dismiss(btn):
+            self.assertIs(btn, allow_zh)
+            tab_group.children[:] = [web_area]
+
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "window", return_value=win),
+            patch.object(mj, "press", side_effect=press_dismiss) as mock_press,
+            patch.object(mj.time, "sleep"),
+        ):
+            got = mj.page()
+            self.assertIs(got, web_area)
+            self.assertEqual(mock_press.call_count, 1)
+
+        # 2. Adversarial dialogs that MUST NEVER be matched or pressed
+        adversarial_cases = [
+            # Wrong domain / subdomain / suffix
+            _FakeNode(
+                "AXGroup",
+                Subrole="AXDialog",
+                Title="Do you want to allow downloads on “evil.com”?",
+                children=[
+                    _FakeNode("AXButton", Title="Cancel"),
+                    _FakeNode("AXButton", Title="Allow"),
+                ],
+            ),
+            _FakeNode(
+                "AXGroup",
+                Subrole="AXDialog",
+                Title="你要允许“www.midjourney.com.evil.com”上的下载吗？",
+                children=[
+                    _FakeNode("AXButton", Title="取消"),
+                    _FakeNode("AXButton", Title="允许"),
+                ],
+            ),
+            _FakeNode(
+                "AXGroup",
+                Subrole="AXDialog",
+                Title="Do you want to allow downloads on “midjourney.com”?",
+                children=[
+                    _FakeNode("AXButton", Title="Cancel"),
+                    _FakeNode("AXButton", Title="Allow"),
+                ],
+            ),
+            # Non-download permission prompt on www.midjourney.com
+            _FakeNode(
+                "AXGroup",
+                Subrole="AXDialog",
+                Title="Do you want to allow “www.midjourney.com” to use your camera?",
+                children=[
+                    _FakeNode("AXButton", Title="Cancel"),
+                    _FakeNode("AXButton", Title="Allow"),
+                ],
+            ),
+            # macOS TCC system-style text
+            _FakeNode(
+                "AXDialog",
+                Title="“Safari”想访问您“下载”文件夹中的文件。",
+                children=[
+                    _FakeNode("AXButton", Title="不允许"),
+                    _FakeNode("AXButton", Title="允许"),
+                ],
+            ),
+            # Unexpected extra button
+            _FakeNode(
+                "AXGroup",
+                Subrole="AXDialog",
+                Title="Do you want to allow downloads on “www.midjourney.com”?",
+                children=[
+                    _FakeNode("AXButton", Title="Cancel"),
+                    _FakeNode("AXButton", Title="Allow"),
+                    _FakeNode("AXButton", Title="Always Allow"),
+                ],
+            ),
+            # Fake web DOM dialog inside AXWebArea MUST NEVER be touched
+            _FakeNode(
+                "AXWebArea",
+                URL=safari_cfg.folder_url,
+                children=[
+                    _FakeNode(
+                        "AXGroup",
+                        Subrole="AXDialog",
+                        Title="Do you want to allow downloads on “www.midjourney.com”?",
+                        children=[
+                            _FakeNode("AXButton", Title="Cancel"),
+                            _FakeNode("AXButton", Title="Allow"),
+                        ],
+                    )
+                ],
+            ),
+        ]
+        for case_node in adversarial_cases:
+            adv_win = _FakeNode(
+                "AXWindow", Subrole="AXStandardWindow", children=[case_node]
+            )
+            with (
+                patch.object(mj, "a", side_effect=_fake_a),
+                patch.object(mj, "press") as mock_press,
+            ):
+                self.assertIsNone(mj._find_safari_download_dialog(adv_win))
+                self.assertFalse(mj._try_allow_safari_download_dialog(adv_win, safari_cfg))
+                mock_press.assert_not_called()
+
+        # 3. Chromium config with auto_allow_safari_downloads=True never triggers Safari auto-allow
+        chrome_cfg = mj.Config(
+            folder_id=TEST_FOLDER_ID,
+            folder_name=TEST_FOLDER_NAME,
+            owner=TEST_OWNER,
+            browser_app="Google Chrome",
+            browser_bundle_id="com.google.Chrome",
+            output_dir=self.base / "out",
+            state_dir=self.base / "state",
+            browser_downloads_dir=self.base / "browser-downloads",
+            auto_allow_safari_downloads=True,
+        )
+        en_dlg = _FakeNode(
+            "AXGroup",
+            Subrole="AXDialog",
+            Title="Do you want to allow downloads on “www.midjourney.com”?",
+            children=[
+                _FakeNode("AXButton", Title="Cancel"),
+                _FakeNode("AXButton", Title="Allow"),
+            ],
+        )
+        en_win = _FakeNode("AXWindow", Subrole="AXStandardWindow", children=[en_dlg])
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "press") as mock_press,
+        ):
+            self.assertFalse(mj._try_allow_safari_download_dialog(en_win, chrome_cfg))
+            mock_press.assert_not_called()
+
+        # 4. AX block surfaces explicit error without silent bypass
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "window", return_value=en_win),
+            patch.object(mj, "press", side_effect=ValueError("No AXPress")),
+        ):
+            with self.assertRaisesRegex(ValueError, "macOS Accessibility blocked"):
+                mj._try_allow_safari_download_dialog(en_win, safari_cfg)
+
+    def test_safari_consecutive_get_image_auto_allows_download_sheet_and_ignores_stale(
+        self,
+    ):
+        safari_cfg = mj.Config(
+            folder_id=TEST_FOLDER_ID,
+            folder_name=TEST_FOLDER_NAME,
+            owner=TEST_OWNER,
+            browser_app="Safari",
+            browser_bundle_id="com.apple.Safari",
+            output_dir=self.base / "out",
+            state_dir=self.base / "state",
+            browser_downloads_dir=self.base / "browser-downloads",
+            auto_allow_safari_downloads=True,
+        )
+        safari_cfg.browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+        mj.set_config(safari_cfg)
+
+        job_id = "cccccccc-dddd-4eee-8fff-000000000000"
+        # Build minimal valid PNG bytes (>10KB) with distinct content per index
+        def make_png(tag: bytes) -> bytes:
+            header = b"\x89PNG\r\n\x1a\n"
+            ihdr = struct.pack(">I4sIIBBBBB", 13, b"IHDR", 896, 1152, 8, 2, 0, 0, 0) + b"\x00\x00\x00\x00"
+            payload = (tag * 3000)[:12000]
+            idat = struct.pack(">I4s", len(payload), b"IDAT") + payload + b"\x00\x00\x00\x00"
+            iend = struct.pack(">I4s", 0, b"IEND") + b"\xaeB`\x82"
+            return header + ihdr + idat + iend
+
+        # Pre-existing stale file for index 0 (older mtime) must be ignored in favor of new -2.png
+        stale_p = safari_cfg.browser_downloads_dir / f"{TEST_OWNER}_old_{job_id}_0.png"
+        stale_p.write_bytes(make_png(b"STALE"))
+        old_time = time.time() - 600
+        os.utime(stale_p, (old_time, old_time))
+
+        folder_links = [
+            _FakeNode(
+                "AXLink",
+                Title=f"prompt {k}",
+                URL=f"https://www.midjourney.com/jobs/{job_id}?index={k}",
+            )
+            for k in range(4)
+        ]
+        folder_web = _FakeNode("AXWebArea", URL=safari_cfg.folder_url, children=folder_links)
+        tab_group = _FakeNode("AXTabGroup", children=[folder_web])
+        win = _FakeNode("AXWindow", Subrole="AXStandardWindow", children=[tab_group])
+
+        state = {"active_idx": None, "allow_presses": 0}
+        download_btns = {}
+        close_btns = {}
+        allow_btns = {}
+
+        for k in range(4):
+            dl_btn = _FakeNode("AXButton", Title="Download image")
+            cl_btn = _FakeNode("AXButton", Title="Close")
+            al_btn = _FakeNode("AXButton", Title="允许", Enabled=True)
+            download_btns[k] = dl_btn
+            close_btns[k] = cl_btn
+            allow_btns[k] = al_btn
+
+        def fake_press(btn):
+            if btn in folder_links:
+                idx = folder_links.index(btn)
+                state["active_idx"] = idx
+                detail_web = _FakeNode(
+                    "AXWebArea",
+                    URL=f"https://www.midjourney.com/jobs/{job_id}?index={idx}&thread=t1",
+                    children=[
+                        _FakeNode("AXLink", Title=TEST_FOLDER_NAME, URL=safari_cfg.folder_url),
+                        download_btns[idx],
+                        close_btns[idx],
+                    ],
+                )
+                tab_group.children[:] = [detail_web]
+            elif btn in download_btns.values():
+                idx = state["active_idx"]
+                if idx == 0:
+                    # Simulate Safari showing Chinese download confirmation sheet on first download
+                    sheet = _FakeNode(
+                        "AXSheet",
+                        children=[
+                            _FakeNode(
+                                "AXStaticText",
+                                Value="你要允许“www.midjourney.com”上的下载吗？",
+                            ),
+                            _FakeNode("AXButton", Title="取消", Enabled=True),
+                            allow_btns[idx],
+                        ],
+                    )
+                    tab_group.children[:] = [tab_group.children[0], sheet]
+                else:
+                    out_p = safari_cfg.browser_downloads_dir / f"{TEST_OWNER}_img_{job_id}_{idx}.png"
+                    out_p.write_bytes(make_png(f"IMG{idx}".encode()))
+            elif btn in allow_btns.values():
+                idx = state["active_idx"]
+                state["allow_presses"] += 1
+                # Dismiss sheet and deliver -2.png (Safari dedupe filename)
+                tab_group.children[:] = [tab_group.children[0]]
+                out_p = safari_cfg.browser_downloads_dir / f"{TEST_OWNER}_img_{job_id}_{idx}-2.png"
+                out_p.write_bytes(make_png(f"NEW{idx}".encode()))
+            elif btn in close_btns.values():
+                state["active_idx"] = None
+                tab_group.children[:] = [folder_web]
+            else:
+                raise AssertionError(f"Unexpected press: {btn}")
+
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "window", return_value=win),
+            patch.object(mj, "press", side_effect=fake_press),
+            patch.object(mj.time, "sleep"),
+        ):
+            results = [mj.get_image(job_id, k) for k in range(4)]
+
+        self.assertEqual(state["allow_presses"], 1)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(
+            results[0]["sha256"], hashlib.sha256(make_png(b"NEW0")).hexdigest()
+        )
+        for k in range(1, 4):
+            self.assertEqual(
+                results[k]["sha256"],
+                hashlib.sha256(make_png(f"IMG{k}".encode())).hexdigest(),
+            )
 
 
 if __name__ == "__main__":

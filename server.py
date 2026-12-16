@@ -72,6 +72,7 @@ class Config:
     output_dir: Path
     state_dir: Path
     browser_downloads_dir: Path
+    auto_allow_safari_downloads: bool = False
 
     @property
     def folder_url(self) -> str:
@@ -105,6 +106,7 @@ def load_config(
     base = ROOT if root is None else root.resolve()
 
     file_data: dict[str, str] = {}
+    has_config_env = "MJ_CONFIG_FILE" in environ
     config_env = environ.get("MJ_CONFIG_FILE", "").strip()
     if config_env:
         cfg_path = _resolve_path(config_env, base)
@@ -117,7 +119,7 @@ def load_config(
         if not isinstance(loaded, dict):
             raise ConfigError(f"Config file must contain a JSON object: {cfg_path}")
         file_data = {str(k): "" if v is None else str(v) for k, v in loaded.items()}
-    else:
+    elif not has_config_env:
         default_cfg = base / "config.json"
         if default_cfg.is_file():
             try:
@@ -193,6 +195,19 @@ def load_config(
         "MJ_BROWSER_DOWNLOADS_DIR", "browser_downloads_dir", "~/Downloads"
     )
 
+    auto_allow_raw = pick(
+        "MJ_AUTO_ALLOW_SAFARI_DOWNLOADS", "auto_allow_safari_downloads", "false"
+    ).lower()
+    if auto_allow_raw in ("true", "1", "yes"):
+        auto_allow_safari_downloads = True
+    elif auto_allow_raw in ("false", "0", "no"):
+        auto_allow_safari_downloads = False
+    else:
+        errors.append(
+            "Invalid MJ_AUTO_ALLOW_SAFARI_DOWNLOADS: must be a boolean (true or false)"
+        )
+        auto_allow_safari_downloads = False
+
     if errors:
         detail = "\n".join(f"- {e}" for e in errors)
         raise ConfigError(
@@ -210,6 +225,7 @@ def load_config(
         output_dir=_resolve_path(output_raw, base),
         state_dir=_resolve_path(state_raw, base),
         browser_downloads_dir=_resolve_path(browser_dl_raw, base),
+        auto_allow_safari_downloads=auto_allow_safari_downloads,
     )
 
 
@@ -624,13 +640,138 @@ def _select_web_area(candidates, cfg: Config):
     return None
 
 
+_SAFARI_MJ_DOWNLOAD_DIALOG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r'^do you want to allow downloads on [“"\']www\.midjourney\.com[”"\']\?$',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'^(?:你)?要允许[“"\'「]www\.midjourney\.com[”"\'」]上的下载(?:项目)?吗[？?]$',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'^(?:你)?要允許[“"\'「]www\.midjourney\.com[”"\'」]上的下載(?:項目)?嗎[？?]$',
+        re.IGNORECASE,
+    ),
+)
+_SAFARI_DOWNLOAD_ALLOW_BUTTONS: frozenset[str] = frozenset({"Allow", "允许", "允許"})
+_SAFARI_DOWNLOAD_CANCEL_BUTTONS: frozenset[str] = frozenset(
+    {"Cancel", "取消", "Don’t Allow", "Don't Allow", "不允许", "不允許"}
+)
+
+
+def _iter_safari_chrome_nodes(e, depth=0):
+    """Walk Safari UI chrome nodes outside AXWebArea so web DOM can never spoof native dialogs."""
+    if not e or depth > 24:
+        return
+    if role(e) == "AXWebArea":
+        return
+    yield e
+    for c in a(e, "Children") or []:
+        yield from _iter_safari_chrome_nodes(c, depth + 1)
+
+
+def _is_safari_dialog_container(node) -> bool:
+    kind = role(node)
+    if kind in ("AXSheet", "AXDialog"):
+        return True
+    return kind == "AXGroup" and a(node, "Subrole") == "AXDialog"
+
+
+def _dialog_message_texts(dialog) -> list[str]:
+    texts: list[str] = []
+    direct = title(dialog)
+    if direct:
+        norm = " ".join(direct.split())
+        if norm:
+            texts.append(norm)
+    for node in _iter_safari_chrome_nodes(dialog):
+        if role(node) == "AXStaticText":
+            val = a(node, "Value")
+            if val is not None:
+                norm = " ".join(str(val).split())
+                if norm and norm not in texts:
+                    texts.append(norm)
+    return texts
+
+
+def _is_safari_midjourney_download_text(text: str) -> bool:
+    norm = " ".join(text.split())
+    return any(p.fullmatch(norm) for p in _SAFARI_MJ_DOWNLOAD_DIALOG_PATTERNS)
+
+
 def _find_safari_permission_dialog_title(w) -> str:
-    for node in walk(w):
-        if role(node) == "AXGroup" and a(node, "Subrole") == "AXDialog":
-            label = title(node)
-            if label and "midjourney.com" in label.lower():
-                return label
+    for node in _iter_safari_chrome_nodes(w):
+        if _is_safari_dialog_container(node):
+            for text in _dialog_message_texts(node):
+                if "midjourney.com" in text.lower():
+                    return text
     return ""
+
+
+def _find_safari_download_dialog(w):
+    """Return (label, allow_button) only for an unambiguous Safari www.midjourney.com download dialog."""
+    seen_buttons = []
+    matches = []
+    for node in _iter_safari_chrome_nodes(w):
+        if not _is_safari_dialog_container(node):
+            continue
+        matched_label = next(
+            (
+                t
+                for t in _dialog_message_texts(node)
+                if _is_safari_midjourney_download_text(t)
+            ),
+            "",
+        )
+        if not matched_label:
+            continue
+        buttons = [
+            n for n in _iter_safari_chrome_nodes(node) if role(n) == "AXButton"
+        ]
+        if len(buttons) != 2:
+            continue
+        allow_btns = [
+            b for b in buttons if title(b).strip() in _SAFARI_DOWNLOAD_ALLOW_BUTTONS
+        ]
+        cancel_btns = [
+            b for b in buttons if title(b).strip() in _SAFARI_DOWNLOAD_CANCEL_BUTTONS
+        ]
+        if len(allow_btns) != 1 or len(cancel_btns) != 1:
+            continue
+        allow_btn = allow_btns[0]
+        if a(allow_btn, "Enabled") is False:
+            continue
+        if any(allow_btn == prev for prev in seen_buttons):
+            continue
+        seen_buttons.append(allow_btn)
+        matches.append((matched_label, allow_btn))
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _try_allow_safari_download_dialog(w, cfg: Config) -> bool:
+    if not (cfg.is_safari and cfg.auto_allow_safari_downloads):
+        return False
+    found = _find_safari_download_dialog(w)
+    if found is None:
+        return False
+    label, allow_btn = found
+    try:
+        press(allow_btn)
+    except ValueError as exc:
+        raise ValueError(
+            f"macOS Accessibility blocked pressing {cfg.browser_app} download dialog ({label})"
+        ) from exc
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        if _find_safari_download_dialog(window()) is None:
+            return True
+    raise ValueError(
+        f"{cfg.browser_app} download dialog did not dismiss after pressing Allow ({label})"
+    )
 
 
 def page():
@@ -639,12 +780,21 @@ def page():
     if cfg.is_safari:
         web = _select_web_area(list(_iter_web_areas(w)), cfg)
         if web is None:
-            dlg = _find_safari_permission_dialog_title(w)
-            if dlg:
-                raise ValueError(
-                    f"{cfg.browser_app} dialog blocking page ({dlg}). "
-                    "Allow downloads for www.midjourney.com in Safari Settings -> Websites -> Downloads."
-                )
+            if _try_allow_safari_download_dialog(w, cfg):
+                end = time.monotonic() + 4.0
+                while True:
+                    w = window()
+                    web = _select_web_area(list(_iter_web_areas(w)), cfg)
+                    if web is not None or time.monotonic() >= end:
+                        break
+                    time.sleep(0.2)
+            if web is None:
+                dlg = _find_safari_permission_dialog_title(w)
+                if dlg:
+                    raise ValueError(
+                        f"{cfg.browser_app} dialog blocking page ({dlg}). "
+                        "Allow downloads for www.midjourney.com in Safari Settings -> Websites -> Downloads."
+                    )
     else:
         web = next((e for e in walk(w) if role(e) == "AXWebArea"), None)
     if web is None:
@@ -1043,9 +1193,12 @@ def detail(job, i):
 
 
 def pnginfo(p):
-    if p.is_symlink() or not p.is_file() or p.stat().st_size < 10000:
+    try:
+        if p.is_symlink() or not p.is_file() or p.stat().st_size < 10000:
+            return None
+        b = p.read_bytes()
+    except OSError:
         return None
-    b = p.read_bytes()
     if not b.startswith(b"\x89PNG\r\n\x1a\n") or b[-8:-4] != b"IEND":
         return None
     width, height = struct.unpack(">II", b[16:24])
@@ -1068,6 +1221,21 @@ def _download_name_re(owner: str, job: str, index: int) -> re.Pattern[str]:
     )
 
 
+def _snapshot_matching_downloads(
+    cfg: Config, job: str, index: int, name_re: re.Pattern[str]
+) -> dict[Path, tuple[int, int]]:
+    snap: dict[Path, tuple[int, int]] = {}
+    for p in cfg.browser_downloads_dir.glob(f"*_{job}_{index}*.png"):
+        if not name_re.fullmatch(p.name):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        snap[p] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
 def get_image(job, i, refresh=False):
     cfg = get_config()
     nodes = list(walk(view()))
@@ -1081,21 +1249,38 @@ def get_image(job, i, refresh=False):
     press(el)
     try:
         onscreen = wait_for(lambda: detail(job, i), 15)
+        name_re = _download_name_re(cfg.owner, job, i)
+        existing = _snapshot_matching_downloads(cfg, job, i, name_re)
         start = time.time() - 1
         press(one(onscreen, "AXButton", "Download image"))
-        name_re = _download_name_re(cfg.owner, job, i)
 
         def newfile():
+            if cfg.is_safari:
+                w = window()
+                if cfg.auto_allow_safari_downloads:
+                    _try_allow_safari_download_dialog(w, cfg)
+                else:
+                    dlg = _find_safari_permission_dialog_title(w)
+                    if dlg:
+                        raise ValueError(
+                            f"{cfg.browser_app} dialog blocking download ({dlg}). "
+                            "Allow downloads for www.midjourney.com in Safari Settings -> Websites -> Downloads."
+                        )
             paths = cfg.browser_downloads_dir.glob(f"*_{job}_{i}*.png")
             for p in paths:
-                if (
-                    name_re.fullmatch(p.name)
-                    and p.stat().st_mtime >= start
-                    and pnginfo(p)
-                ):
-                    return p
+                if not name_re.fullmatch(p.name):
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                prev = existing.get(p)
+                is_new_or_updated = prev is None or (st.st_mtime_ns, st.st_size) != prev
+                if is_new_or_updated and (prev is None or st.st_mtime >= start):
+                    if pnginfo(p):
+                        return p
 
-        p = wait_for(newfile, 25)
+        p = wait_for(newfile, 40)
         if out.is_symlink():
             raise ValueError("Unsafe output")
         if out.exists() and pnginfo(out) != dict(pnginfo(p), path=str(out)):
@@ -1110,10 +1295,13 @@ def get_image(job, i, refresh=False):
             tmp.replace(out)
         return pnginfo(out)
     finally:
-        same = detail(job, i)
+        try:
+            same = detail(job, i)
+        except ValueError:
+            same = None
         if same:
             press(one(same, "AXButton", "Close"))
-            wait_for(lambda: page_url(page()) == cfg.folder_url)
+            wait_for(lambda: page_url(page()) == cfg.folder_url, 15)
             time.sleep(0.4)
 
 

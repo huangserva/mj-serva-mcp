@@ -7,5 +7,6 @@
   "browser_bundle_id": "",
   "output_dir": "./downloads",
   "state_dir": "./.state",
-  "browser_downloads_dir": "~/Downloads"
+  "browser_downloads_dir": "~/Downloads",
+  "auto_allow_safari_downloads": false
 }
