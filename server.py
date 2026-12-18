@@ -1053,6 +1053,80 @@ def _has_collapsed_folder_header(nodes, cfg: Config) -> bool:
     return any(_matches_header_text(n) for n in window_slice)
 
 
+_BREADCRUMB_HEADER_ROLES: frozenset[str] = frozenset(
+    {"AXGroup", "AXStaticText", "AXButton", "AXLink", "AXImage", "AXHeading"}
+)
+_BREADCRUMB_HEADER_MAX_NODES = 24
+
+
+def _has_breadcrumb_folder_header(nodes, cfg: Config) -> bool:
+    """Late-2026 Midjourney folder header: Back / Folders / <name> / Share.
+
+    The header no longer has "Rename folder" and the sidebar no longer links the
+    folder. Accept only a small, self-contained header container (found by
+    climbing real AXParent links from the page's single Share button) whose
+    content is exactly the breadcrumb, in order, with no other controls or text.
+    The page URL has already been matched exactly to the folder UUID by view();
+    ownership and Private access are still verified afterwards in the Share panel.
+    """
+    share_btns = [e for e in nodes if role(e) == "AXButton" and title(e) == "Share"]
+    if len(share_btns) != 1:
+        return False
+    share_btn = share_btns[0]
+
+    def is_back(el) -> bool:
+        return role(el) in ("AXLink", "AXButton") and title(el) == "Back"
+
+    def static_value(el) -> str | None:
+        if role(el) != "AXStaticText":
+            return None
+        val = a(el, "Value")
+        return None if val is None else str(val).strip()
+
+    container = None
+    cur = a(share_btn, "Parent")
+    for _ in range(4):
+        if cur is None or role(cur) in ("AXWebArea", "AXWindow"):
+            return False
+        if any(is_back(n) for n in walk(cur)):
+            container = cur
+            break
+        cur = a(cur, "Parent")
+    if container is None:
+        return False
+
+    sub = list(walk(container))
+    if len(sub) > _BREADCRUMB_HEADER_MAX_NODES:
+        return False
+    backs = [n for n in sub if is_back(n)]
+    if len(backs) != 1:
+        return False
+    allowed_inside = set(walk(backs[0])) | set(walk(share_btn))
+    folders_texts = []
+    name_texts = []
+    for n in sub:
+        kind = role(n)
+        if kind not in _BREADCRUMB_HEADER_ROLES:
+            return False
+        if n in allowed_inside:
+            continue
+        if kind in ("AXButton", "AXLink"):
+            return False
+        val = static_value(n)
+        if val is None or val == "":
+            continue
+        if val == "Folders":
+            folders_texts.append(n)
+        elif val == cfg.folder_name:
+            name_texts.append(n)
+        else:
+            return False
+    if len(folders_texts) != 1 or len(name_texts) != 1:
+        return False
+    order = [sub.index(x) for x in (backs[0], folders_texts[0], name_texts[0], share_btn)]
+    return order == sorted(order)
+
+
 def _has_folder_label(nodes, cfg: Config) -> bool:
     if any(
         role(e) == "AXLink"
@@ -1061,7 +1135,9 @@ def _has_folder_label(nodes, cfg: Config) -> bool:
         for e in nodes
     ):
         return True
-    return _has_collapsed_folder_header(nodes, cfg)
+    if _has_collapsed_folder_header(nodes, cfg):
+        return True
+    return _has_breadcrumb_folder_header(nodes, cfg)
 
 
 def auth():

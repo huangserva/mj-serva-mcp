@@ -2082,6 +2082,186 @@ class SafariSupport(unittest.TestCase):
                     mj.auth()
                 press_mock.assert_not_called()
 
+    def test_breadcrumb_folder_header_verification(self):
+        """Late-2026 header: Back / Folders / <name> / Share, no Rename, no sidebar link."""
+        other_uuid = "99999999-2222-4333-8444-555555555555"
+        def header_children(name=TEST_FOLDER_NAME, share=True, extra=()):
+            kids = [
+                _FakeNode("AXLink", Title="Back", URL=_FakeNSURL("https://www.midjourney.com/folders")),
+                _FakeNode("AXStaticText", Value="Folders"),
+                _FakeNode("AXStaticText", Value=name),
+            ]
+            kids.extend(extra)
+            if share:
+                kids.append(_FakeNode("AXButton", Title="Share"))
+            return kids
+
+        def body():
+            return [
+                _FakeNode("AXStaticText", Value="You've reached the end"),
+                _FakeNode("AXButton", Title="Shrink"),
+                _FakeNode("AXButton", Title="Expand"),
+                _FakeNode("AXTextArea", Title="Prompt", Value=""),
+                _FakeNode("AXButton", Title="Search"),
+            ]
+
+        def build(page_url=None, header=None, extra_body=()):
+            hdr = _FakeNode(
+                "AXGroup",
+                children=[_FakeNode("AXGroup", children=header if header is not None else header_children())],
+            )
+            return _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(page_url or self.cfg.folder_url),
+                children=[*sidebar_copy(), hdr, *body(), *extra_body],
+            )
+
+        def sidebar_copy():
+            return [
+                _FakeNode(
+                    "AXGroup",
+                    children=[
+                        _FakeNode("AXLink", Title="Create", URL=_FakeNSURL("https://www.midjourney.com/imagine")),
+                        _FakeNode(
+                            "AXLink",
+                            Title="Folders",
+                            URL=_FakeNSURL("https://www.midjourney.com/folders"),
+                            children=[_FakeNode("AXStaticText", Value="Folders")],
+                        ),
+                    ],
+                )
+            ]
+
+        def share_modal_web():
+            return _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[
+                    _FakeNode(
+                        "AXDialog",
+                        children=[
+                            _FakeNode("AXHeading", Title=f"Share “{TEST_FOLDER_NAME}”"),
+                            _FakeNode(
+                                "AXList",
+                                children=[
+                                    _FakeNode("AXStaticText", Value=TEST_OWNER),
+                                    _FakeNode("AXStaticText", Value="you"),
+                                    _FakeNode("AXStaticText", Value="Owner"),
+                                ],
+                            ),
+                            _FakeNode("AXButton", Title="GENERAL ACCESS Private Only people with access"),
+                            _FakeNode("AXButton", Title="Close"),
+                        ],
+                    )
+                ],
+            )
+
+        # Positive: new layout passes the header anchor and the Share panel checks.
+        ok_web = build()
+        with patch.object(mj, "a", side_effect=_fake_a):
+            ok_nodes = list(mj.walk(ok_web))
+            self.assertFalse(mj._has_collapsed_folder_header(ok_nodes, self.cfg))
+            self.assertTrue(mj._has_folder_label(ok_nodes, self.cfg))
+        modal = share_modal_web()
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", side_effect=[ok_web, modal, ok_web]),
+            patch.object(mj, "press") as press_mock,
+            patch.object(mj.time, "sleep"),
+        ):
+            mj.auth()
+            pressed = [mj.title(c.args[0]) for c in press_mock.call_args_list]
+        self.assertEqual(pressed, ["Share", "Close"])
+
+        # Header passes, but Share panel shows a second member -> still refused.
+        shared_modal = share_modal_web()
+        with patch.object(mj, "a", side_effect=_fake_a):
+            lst = [n for n in mj.walk(shared_modal) if mj.role(n) == "AXList"][0]
+        lst.children.append(_FakeNode("AXStaticText", Value="intruder"))
+        with (
+            patch.object(mj, "a", side_effect=_fake_a),
+            patch.object(mj, "page", side_effect=[build(), shared_modal, build()]),
+            patch.object(mj, "press"),
+            patch.object(mj.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Cannot verify"):
+                mj.auth()
+
+        # Old layouts still pass (sidebar link / Rename folder header) — covered
+        # by test_collapsed_sidebar_folder_header_verification and other tests.
+
+        def label_rejected(web):
+            with patch.object(mj, "a", side_effect=_fake_a):
+                return not mj._has_folder_label(list(mj.walk(web)), self.cfg)
+
+        bad_cases = {
+            "wrong name": build(header=header_children(name="Other-Folder")),
+            "name prefix only": build(header=header_children(name=TEST_FOLDER_NAME + " copy")),
+            "share missing": build(header=header_children(share=False)),
+            "back missing": build(header=header_children()[1:]),
+            "folders crumb missing": build(
+                header=[header_children()[0], *header_children()[2:]]
+            ),
+            "extra control in header": build(
+                header=header_children(extra=[_FakeNode("AXButton", Title="Delete")])
+            ),
+            "extra text in header": build(
+                header=header_children(extra=[_FakeNode("AXStaticText", Value="shared by someone")])
+            ),
+            "text area in header": build(
+                header=header_children(extra=[_FakeNode("AXTextArea", Title="Prompt")])
+            ),
+            "second share button": build(
+                extra_body=[_FakeNode("AXButton", Title="Share")]
+            ),
+            "wrong order": build(
+                header=[
+                    _FakeNode("AXLink", Title="Back"),
+                    _FakeNode("AXStaticText", Value=TEST_FOLDER_NAME),
+                    _FakeNode("AXStaticText", Value="Folders"),
+                    _FakeNode("AXButton", Title="Share"),
+                ]
+            ),
+            "name only in body": build(
+                header=header_children(name="Other-Folder"),
+                extra_body=[_FakeNode("AXStaticText", Value=TEST_FOLDER_NAME)],
+            ),
+        }
+        # Flat nodes without AXParent wiring must fail closed.
+        flat = [
+            _FakeNode("AXLink", Title="Back"),
+            _FakeNode("AXStaticText", Value="Folders"),
+            _FakeNode("AXStaticText", Value=TEST_FOLDER_NAME),
+            _FakeNode("AXButton", Title="Share"),
+        ]
+        with patch.object(mj, "a", side_effect=_fake_a):
+            self.assertFalse(mj._has_breadcrumb_folder_header(flat, self.cfg))
+        for name, web in bad_cases.items():
+            with self.subTest(name):
+                self.assertTrue(label_rejected(web))
+                with (
+                    patch.object(mj, "a", side_effect=_fake_a),
+                    patch.object(mj, "page", return_value=web),
+                    patch.object(mj, "press") as press_mock,
+                ):
+                    with self.assertRaisesRegex(ValueError, "wrong folder label"):
+                        mj.auth()
+                    press_mock.assert_not_called()
+
+        # Correct name and header, but a different folder UUID in the URL.
+        wrong_uuid_web = build(page_url=f"https://www.midjourney.com/folders/{other_uuid}")
+        # Correct header on a non-folder Midjourney page.
+        explore_web = build(page_url="https://www.midjourney.com/explore")
+        for web in (wrong_uuid_web, explore_web):
+            with (
+                patch.object(mj, "a", side_effect=_fake_a),
+                patch.object(mj, "page", return_value=web),
+                patch.object(mj, "press") as press_mock,
+            ):
+                with self.assertRaisesRegex(ValueError, "Please open"):
+                    mj.auth()
+                press_mock.assert_not_called()
+
     def test_safari_share_modal_axcontentlist_sole_owner_and_rejection(self):
         def make_main_web():
             return _FakeNode(
