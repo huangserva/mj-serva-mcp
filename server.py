@@ -1054,8 +1054,17 @@ def _has_collapsed_folder_header(nodes, cfg: Config) -> bool:
 
 
 _BREADCRUMB_HEADER_ROLES: frozenset[str] = frozenset(
-    {"AXGroup", "AXStaticText", "AXButton", "AXLink", "AXImage", "AXHeading"}
+    {
+        "AXGroup",
+        "AXStaticText",
+        "AXButton",
+        "AXLink",
+        "AXImage",
+        "AXHeading",
+        "AXPopUpButton",
+    }
 )
+_FOLDERS_INDEX_URL = "https://www.midjourney.com/folders"
 _BREADCRUMB_HEADER_MAX_NODES = 24
 
 
@@ -1063,7 +1072,7 @@ def _has_breadcrumb_folder_header(nodes, cfg: Config) -> bool:
     """Late-2026 Midjourney folder header: Back / Folders / <name> / Share.
 
     The header no longer has "Rename folder" and the sidebar no longer links the
-    folder. Accept only a small, self-contained header container (found by
+    folder; folder actions moved into a "More options" pop-up. Accept only a small, self-contained header container (found by
     climbing real AXParent links from the page's single Share button) whose
     content is exactly the breadcrumb, in order, with no other controls or text.
     The page URL has already been matched exactly to the folder UUID by view();
@@ -1075,7 +1084,9 @@ def _has_breadcrumb_folder_header(nodes, cfg: Config) -> bool:
     share_btn = share_btns[0]
 
     def is_back(el) -> bool:
-        return role(el) in ("AXLink", "AXButton") and title(el) == "Back"
+        if role(el) == "AXLink":
+            return title(el) == "Back" and url(el) == _FOLDERS_INDEX_URL
+        return role(el) == "AXButton" and title(el) == "Back"
 
     def static_value(el) -> str | None:
         if role(el) != "AXStaticText":
@@ -1101,7 +1112,16 @@ def _has_breadcrumb_folder_header(nodes, cfg: Config) -> bool:
     backs = [n for n in sub if is_back(n)]
     if len(backs) != 1:
         return False
+    # The folder's own "More options" menu (owner actions) is the only extra
+    # control tolerated; at most one, never pressed here.
+    more_btns = [
+        n for n in sub if role(n) == "AXPopUpButton" and title(n) == "More options"
+    ]
+    if len(more_btns) > 1:
+        return False
     allowed_inside = set(walk(backs[0])) | set(walk(share_btn))
+    for m in more_btns:
+        allowed_inside |= set(walk(m))
     folders_texts = []
     name_texts = []
     for n in sub:
@@ -1110,7 +1130,7 @@ def _has_breadcrumb_folder_header(nodes, cfg: Config) -> bool:
             return False
         if n in allowed_inside:
             continue
-        if kind in ("AXButton", "AXLink"):
+        if kind in ("AXButton", "AXLink", "AXPopUpButton"):
             return False
         val = static_value(n)
         if val is None or val == "":

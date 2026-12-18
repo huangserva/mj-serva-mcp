@@ -2085,11 +2085,20 @@ class SafariSupport(unittest.TestCase):
     def test_breadcrumb_folder_header_verification(self):
         """Late-2026 header: Back / Folders / <name> / Share, no Rename, no sidebar link."""
         other_uuid = "99999999-2222-4333-8444-555555555555"
-        def header_children(name=TEST_FOLDER_NAME, share=True, extra=()):
+        def header_children(
+            name=TEST_FOLDER_NAME,
+            share=True,
+            extra=(),
+            back_url="https://www.midjourney.com/folders",
+        ):
+            # Mirrors the live Safari tree seen 2026-12-18.
             kids = [
-                _FakeNode("AXLink", Title="Back", URL=_FakeNSURL("https://www.midjourney.com/folders")),
+                _FakeNode("AXLink", Title="Back", URL=_FakeNSURL(back_url)),
                 _FakeNode("AXStaticText", Value="Folders"),
+                _FakeNode("AXGroup", Subrole="AXApplicationGroup"),
                 _FakeNode("AXStaticText", Value=name),
+                _FakeNode("AXGroup"),
+                _FakeNode("AXPopUpButton", Title="More options"),
             ]
             kids.extend(extra)
             if share:
@@ -2199,6 +2208,21 @@ class SafariSupport(unittest.TestCase):
             "name prefix only": build(header=header_children(name=TEST_FOLDER_NAME + " copy")),
             "share missing": build(header=header_children(share=False)),
             "back missing": build(header=header_children()[1:]),
+            "back points elsewhere": build(
+                header=header_children(
+                    back_url=f"https://www.midjourney.com/folders/{other_uuid}"
+                )
+            ),
+            "second more-options menu": build(
+                header=header_children(
+                    extra=[_FakeNode("AXPopUpButton", Title="More options")]
+                )
+            ),
+            "other popup in header": build(
+                header=header_children(
+                    extra=[_FakeNode("AXPopUpButton", Title="Move to folder")]
+                )
+            ),
             "folders crumb missing": build(
                 header=[header_children()[0], *header_children()[2:]]
             ),
@@ -2216,7 +2240,7 @@ class SafariSupport(unittest.TestCase):
             ),
             "wrong order": build(
                 header=[
-                    _FakeNode("AXLink", Title="Back"),
+                    _FakeNode("AXLink", Title="Back", URL=_FakeNSURL("https://www.midjourney.com/folders")),
                     _FakeNode("AXStaticText", Value=TEST_FOLDER_NAME),
                     _FakeNode("AXStaticText", Value="Folders"),
                     _FakeNode("AXButton", Title="Share"),
@@ -2229,7 +2253,7 @@ class SafariSupport(unittest.TestCase):
         }
         # Flat nodes without AXParent wiring must fail closed.
         flat = [
-            _FakeNode("AXLink", Title="Back"),
+            _FakeNode("AXLink", Title="Back", URL=_FakeNSURL("https://www.midjourney.com/folders")),
             _FakeNode("AXStaticText", Value="Folders"),
             _FakeNode("AXStaticText", Value=TEST_FOLDER_NAME),
             _FakeNode("AXButton", Title="Share"),
