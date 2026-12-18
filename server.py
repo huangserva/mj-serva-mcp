@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1054,29 +1055,25 @@ def _has_collapsed_folder_header(nodes, cfg: Config) -> bool:
 
 
 _BREADCRUMB_HEADER_ROLES: frozenset[str] = frozenset(
-    {
-        "AXGroup",
-        "AXStaticText",
-        "AXButton",
-        "AXLink",
-        "AXImage",
-        "AXHeading",
-        "AXPopUpButton",
-    }
+    {"AXGroup", "AXStaticText", "AXImage", "AXHeading"}
+)
+_BREADCRUMB_ANCHOR_CHILD_ROLES: frozenset[str] = frozenset(
+    {"AXGroup", "AXStaticText", "AXImage"}
 )
 _FOLDERS_INDEX_URL = "https://www.midjourney.com/folders"
 _BREADCRUMB_HEADER_MAX_NODES = 24
 
 
 def _has_breadcrumb_folder_header(nodes, cfg: Config) -> bool:
-    """Late-2026 Midjourney folder header: Back / Folders / <name> / Share.
+    """Late-2026 Midjourney folder header: Back / Folders / <name> / More options / Share.
 
     The header no longer has "Rename folder" and the sidebar no longer links the
-    folder; folder actions moved into a "More options" pop-up. Accept only a small, self-contained header container (found by
-    climbing real AXParent links from the page's single Share button) whose
-    content is exactly the breadcrumb, in order, with no other controls or text.
-    The page URL has already been matched exactly to the folder UUID by view();
-    ownership and Private access are still verified afterwards in the Share panel.
+    folder; folder actions moved into a "More options" pop-up. Accept only a
+    small, self-contained header container (found by climbing real AXParent
+    links from the page's single Share button) whose content is exactly that
+    breadcrumb, in that order, with no other controls or text. The page URL has
+    already been matched exactly to the folder UUID by view(); sole ownership
+    and Private access are still verified afterwards in the Share panel.
     """
     share_btns = [e for e in nodes if role(e) == "AXButton" and title(e) == "Share"]
     if len(share_btns) != 1:
@@ -1084,66 +1081,67 @@ def _has_breadcrumb_folder_header(nodes, cfg: Config) -> bool:
     share_btn = share_btns[0]
 
     def is_back(el) -> bool:
-        if role(el) == "AXLink":
-            return title(el) == "Back" and url(el) == _FOLDERS_INDEX_URL
-        return role(el) == "AXButton" and title(el) == "Back"
+        return (
+            role(el) == "AXLink"
+            and title(el) == "Back"
+            and url(el) == _FOLDERS_INDEX_URL
+        )
 
-    def static_value(el) -> str | None:
-        if role(el) != "AXStaticText":
-            return None
-        val = a(el, "Value")
-        return None if val is None else str(val).strip()
+    def is_more(el) -> bool:
+        return _is_popup_button(el, cfg) and title(el) == "More options"
 
-    container = None
+    def static_value(el) -> str:
+        return str(a(el, "Value") or "").strip()
+
+    # Climb at most 4 levels; read at most MAX+1 nodes per level so a large
+    # ancestor is rejected without walking the whole page (each level only grows).
+    sub = None
     cur = a(share_btn, "Parent")
     for _ in range(4):
         if cur is None or role(cur) in ("AXWebArea", "AXWindow"):
             return False
-        if any(is_back(n) for n in walk(cur)):
-            container = cur
+        level = list(itertools.islice(walk(cur), _BREADCRUMB_HEADER_MAX_NODES + 1))
+        if len(level) > _BREADCRUMB_HEADER_MAX_NODES:
+            return False
+        if any(is_back(n) for n in level):
+            sub = level
             break
         cur = a(cur, "Parent")
-    if container is None:
+    if sub is None or share_btn not in sub:
         return False
 
-    sub = list(walk(container))
-    if len(sub) > _BREADCRUMB_HEADER_MAX_NODES:
-        return False
     backs = [n for n in sub if is_back(n)]
-    if len(backs) != 1:
+    mores = [n for n in sub if is_more(n)]
+    if len(backs) != 1 or len(mores) != 1:
         return False
-    # The folder's own "More options" menu (owner actions) is the only extra
-    # control tolerated; at most one, never pressed here.
-    more_btns = [
-        n for n in sub if role(n) == "AXPopUpButton" and title(n) == "More options"
-    ]
-    if len(more_btns) > 1:
-        return False
-    allowed_inside = set(walk(backs[0])) | set(walk(share_btn))
-    for m in more_btns:
-        allowed_inside |= set(walk(m))
-    folders_texts = []
-    name_texts = []
+    back_btn, more_btn = backs[0], mores[0]
+
+    # Anchor controls may only contain display nodes; text inside an anchor must
+    # be empty or the anchor's own label.
+    accounted: set = set()
+    for anchor in (back_btn, more_btn, share_btn):
+        accounted.add(anchor)
+        for d in list(walk(anchor))[1:]:
+            if role(d) not in _BREADCRUMB_ANCHOR_CHILD_ROLES:
+                return False
+            if role(d) == "AXStaticText" and static_value(d) not in ("", title(anchor)):
+                return False
+            accounted.add(d)
+
+    texts = []
     for n in sub:
+        if n in accounted:
+            continue
         kind = role(n)
         if kind not in _BREADCRUMB_HEADER_ROLES:
             return False
-        if n in allowed_inside:
-            continue
-        if kind in ("AXButton", "AXLink", "AXPopUpButton"):
+        if kind == "AXHeading" and title(n) not in ("", cfg.folder_name):
             return False
-        val = static_value(n)
-        if val is None or val == "":
-            continue
-        if val == "Folders":
-            folders_texts.append(n)
-        elif val == cfg.folder_name:
-            name_texts.append(n)
-        else:
-            return False
-    if len(folders_texts) != 1 or len(name_texts) != 1:
+        if kind == "AXStaticText" and static_value(n):
+            texts.append(n)
+    if [static_value(n) for n in texts] != ["Folders", cfg.folder_name]:
         return False
-    order = [sub.index(x) for x in (backs[0], folders_texts[0], name_texts[0], share_btn)]
+    order = [sub.index(x) for x in (back_btn, texts[0], texts[1], more_btn, share_btn)]
     return order == sorted(order)
 
 
@@ -1265,6 +1263,16 @@ def status(open_folder: bool = False) -> dict:
     }
 
 
+def _has_detail_folder_link(nodes, cfg: Config) -> bool:
+    """Job detail pages still link back to the folder by name and exact folder URL."""
+    return any(
+        role(e) == "AXLink"
+        and _matches_folder_link(title(e), cfg.folder_name)
+        and url(e) == cfg.folder_url
+        for e in nodes
+    )
+
+
 def detail(job, i):
     cfg = get_config()
     web = page()
@@ -1277,12 +1285,7 @@ def detail(job, i):
     ):
         return None
     nodes = list(walk(web))
-    if not any(
-        role(e) == "AXLink"
-        and _matches_folder_link(title(e), cfg.folder_name)
-        and url(e) == cfg.folder_url
-        for e in nodes
-    ):
+    if not _has_detail_folder_link(nodes, cfg):
         return None
     if any(role(e) == "AXButton" and title(e) == "Download image" for e in nodes):
         return nodes
@@ -1928,7 +1931,7 @@ def restore(request_id: str, index: int = 1) -> dict:
     ):
         raise ValueError("Unexpected detail")
     nodes = list(walk(web))
-    if not any(role(e) == "AXLink" and url(e) == cfg.folder_url for e in nodes):
+    if not _has_detail_folder_link(nodes, cfg):
         raise ValueError("Wrong folder")
     press(one(nodes, "AXButton", "Close"))
     wait_for(lambda: page_url(page()) == cfg.folder_url)

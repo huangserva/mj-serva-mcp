@@ -1,5 +1,6 @@
 """Offline safety tests: no real account, browser actions, or submissions."""
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -1444,7 +1445,11 @@ class SafariSupport(unittest.TestCase):
                     "AXWebArea",
                     URL=_FakeNSURL(detail_url),
                     children=[
-                        _FakeNode("AXLink", URL=_FakeNSURL(self.cfg.folder_url)),
+                        _FakeNode(
+                            "AXLink",
+                            Title=TEST_FOLDER_NAME,
+                            URL=_FakeNSURL(self.cfg.folder_url),
+                        ),
                         close_btn,
                     ],
                 )
@@ -2081,6 +2086,235 @@ class SafariSupport(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong folder label"):
                     mj.auth()
                 press_mock.assert_not_called()
+
+    def test_breadcrumb_header_review_round_2(self):
+        """Review follow-up: Back strictness, popup detection, boundaries, Share panel."""
+        folders_url = "https://www.midjourney.com/folders"
+
+        def back(url=folders_url, role="AXLink", **kw):
+            attrs = {"Title": "Back", **kw}
+            if url is not None:
+                attrs["URL"] = _FakeNSURL(url)
+            return _FakeNode(role, **attrs)
+
+        def more(role="AXPopUpButton", **kw):
+            return _FakeNode(role, Title="More options", **kw)
+
+        def crumbs(
+            name=TEST_FOLDER_NAME, back_node=None, more_node="default", share_node=None, extra=()
+        ):
+            kids = [
+                back_node if back_node is not None else back(),
+                _FakeNode("AXStaticText", Value="Folders"),
+                _FakeNode("AXGroup", Subrole="AXApplicationGroup"),
+                _FakeNode("AXStaticText", Value=name),
+                _FakeNode("AXGroup"),
+            ]
+            if more_node == "default":
+                kids.append(more())
+            elif more_node is not None:
+                kids.append(more_node)
+            kids.extend(extra)
+            kids.append(share_node if share_node is not None else _FakeNode("AXButton", Title="Share"))
+            return kids
+
+        def page_with(header, body=()):
+            hdr = _FakeNode("AXGroup", children=[_FakeNode("AXGroup", children=header)])
+            return _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[
+                    _FakeNode(
+                        "AXLink",
+                        Title="Folders",
+                        URL=_FakeNSURL(folders_url),
+                        children=[_FakeNode("AXStaticText", Value="Folders")],
+                    ),
+                    hdr,
+                    _FakeNode("AXTextArea", Title="Prompt", Value=""),
+                    *body,
+                ],
+            )
+
+        def label_ok(web, cfg=None):
+            with patch.object(mj, "a", side_effect=_fake_a):
+                return mj._has_folder_label(list(mj.walk(web)), cfg or self.cfg)
+
+        # Positives.
+        self.assertTrue(label_ok(page_with(crumbs())))
+        # M2: Safari exposes the menu as AXButton + HasPopup.
+        self.assertTrue(label_ok(page_with(crumbs(more_node=more("AXButton", HasPopup=1)))))
+        self.assertTrue(
+            label_ok(page_with(crumbs(more_node=more("AXButton", PopupValue="menu"))))
+        )
+        # L3: anchors may carry their own label text / icons.
+        self.assertTrue(
+            label_ok(
+                page_with(
+                    crumbs(
+                        share_node=_FakeNode(
+                            "AXButton",
+                            Title="Share",
+                            children=[
+                                _FakeNode("AXImage"),
+                                _FakeNode("AXStaticText", Value="Share"),
+                            ],
+                        )
+                    )
+                )
+            )
+        )
+        # L1: a folder literally named "Folders".
+        folders_cfg = dataclasses.replace(self.cfg, folder_name="Folders")
+        self.assertTrue(label_ok(page_with(crumbs(name="Folders")), folders_cfg))
+        self.assertFalse(
+            label_ok(
+                page_with(
+                    crumbs(
+                        name="Folders",
+                        extra=[_FakeNode("AXStaticText", Value="Folders")],
+                    )
+                ),
+                folders_cfg,
+            )
+        )
+        # Exactly at the 24-node limit still passes.
+        self.assertTrue(
+            label_ok(page_with(crumbs(extra=[_FakeNode("AXGroup") for _ in range(16)])))
+        )
+
+        deep_share = _FakeNode("AXButton", Title="Share")
+        nested = deep_share
+        for _ in range(4):
+            nested = _FakeNode("AXGroup", children=[nested])
+        bad = {
+            # M1
+            "back is AXButton": crumbs(back_node=back(url=None, role="AXButton")),
+            "back is AXButton with url": crumbs(back_node=back(role="AXButton")),
+            "back url empty": crumbs(back_node=back(url="")),
+            "back url missing": crumbs(back_node=back(url=None)),
+            "back url query": crumbs(back_node=back(url=folders_url + "?sort=new")),
+            "back url trailing slash": crumbs(back_node=back(url=folders_url + "/")),
+            "two backs": crumbs(extra=[back()]),
+            # M2
+            "more options missing": crumbs(more_node=None),
+            "more options plain button": crumbs(more_node=more("AXButton")),
+            "two more options": crumbs(extra=[more("AXButton", HasPopup=1)]),
+            "more options renamed": crumbs(
+                more_node=_FakeNode("AXPopUpButton", Title="Folder options")
+            ),
+            "open menu under more options": crumbs(
+                more_node=more(
+                    children=[_FakeNode("AXMenu", children=[_FakeNode("AXMenuItem", Title="Delete")])]
+                )
+            ),
+            # M4 boundaries
+            "duplicate Folders": crumbs(extra=[_FakeNode("AXStaticText", Value="Folders")]),
+            "duplicate name": crumbs(extra=[_FakeNode("AXStaticText", Value=TEST_FOLDER_NAME)]),
+            # container = 1 group + 7 breadcrumb nodes + 16 = 24 is the limit; 17 -> 25.
+            "over 24 nodes": crumbs(extra=[_FakeNode("AXGroup") for _ in range(17)]),
+            "heading with other title": crumbs(extra=[_FakeNode("AXHeading", Title="Shared with you")]),
+            # L3: controls hidden inside anchors
+            "button inside share": crumbs(
+                share_node=_FakeNode(
+                    "AXButton", Title="Share", children=[_FakeNode("AXButton", Title="Delete")]
+                )
+            ),
+            "foreign text inside back": crumbs(
+                back_node=back(children=[_FakeNode("AXStaticText", Value="Other-Folder")])
+            ),
+        }
+        for name, header in bad.items():
+            with self.subTest(name):
+                self.assertFalse(label_ok(page_with(header)))
+        # Share nested more than 4 levels below the breadcrumb container.
+        self.assertFalse(label_ok(page_with(crumbs(share_node=nested))))
+        # Back only in the page body: the climb must stop at AXWebArea.
+        self.assertFalse(
+            label_ok(page_with(crumbs()[1:], body=[back()]))
+        )
+
+        # Share panel still decides ownership and privacy on the new path.
+        def modal(members, access="GENERAL ACCESS Private Only people with access"):
+            return _FakeNode(
+                "AXWebArea",
+                URL=_FakeNSURL(self.cfg.folder_url),
+                children=[
+                    _FakeNode(
+                        "AXDialog",
+                        children=[
+                            _FakeNode("AXHeading", Title=f"Share “{TEST_FOLDER_NAME}”"),
+                            _FakeNode(
+                                "AXList",
+                                children=[_FakeNode("AXStaticText", Value=v) for v in members],
+                            ),
+                            _FakeNode("AXButton", Title=access),
+                            _FakeNode("AXButton", Title="Close"),
+                        ],
+                    )
+                ],
+            )
+
+        panel_cases = {
+            "public folder": modal(
+                [TEST_OWNER, "you", "Owner"],
+                access="GENERAL ACCESS Public Anyone with the link can view",
+            ),
+            "someone else owns it": modal(["someone_else", "Owner", TEST_OWNER, "you", "Editor"]),
+            "I am only editor": modal([TEST_OWNER, "you", "Editor"]),
+            "other owner alone": modal(["someone_else", "you", "Owner"]),
+        }
+        for name, panel in panel_cases.items():
+            with self.subTest(name):
+                main = page_with(crumbs())
+                with (
+                    patch.object(mj, "a", side_effect=_fake_a),
+                    patch.object(mj, "page", side_effect=[main, panel, main]),
+                    patch.object(mj, "press") as press_mock,
+                    patch.object(mj.time, "sleep"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "Cannot verify"):
+                        mj.auth()
+                    self.assertEqual(
+                        [mj.title(c.args[0]) for c in press_mock.call_args_list],
+                        ["Share", "Close"],
+                    )
+
+    def test_restore_requires_named_folder_link_on_detail_page(self):
+        job_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        rec = {
+            "request": "safari-restore-neg",
+            "digest": "abc",
+            "status": "complete",
+            "job": job_id,
+            "previous": [],
+            "prefix": "quiet lotus",
+            "aspect": "4:5",
+        }
+        (self.cfg.state_dir / "safari-restore-neg.json").write_text(json.dumps(rec))
+        other = "https://www.midjourney.com/folders/99999999-2222-4333-8444-555555555555"
+        for link in (
+            _FakeNode("AXLink", URL=_FakeNSURL(self.cfg.folder_url)),
+            _FakeNode("AXLink", Title="Other-Folder", URL=_FakeNSURL(self.cfg.folder_url)),
+            _FakeNode("AXLink", Title=TEST_FOLDER_NAME, URL=_FakeNSURL(other)),
+            _FakeNode("AXLink", Title="Back", URL=_FakeNSURL("https://www.midjourney.com/folders")),
+        ):
+            with self.subTest(title=link.attrs.get("Title")):
+                detail_web = _FakeNode(
+                    "AXWebArea",
+                    URL=_FakeNSURL(f"https://www.midjourney.com/jobs/{job_id}?index=0"),
+                    children=[link, _FakeNode("AXButton", Title="Close")],
+                )
+                with (
+                    patch.object(mj, "a", side_effect=_fake_a),
+                    patch.object(mj, "page", return_value=detail_web),
+                    patch.object(mj, "press") as press_mock,
+                ):
+                    with self.assertRaisesRegex(ValueError, "Wrong folder"):
+                        mj.restore.__wrapped__("safari-restore-neg", index=1)
+                    press_mock.assert_not_called()
+                    with self.assertRaises(ValueError):
+                        mj.wait_for(lambda: mj.detail(job_id, 0), 0)
 
     def test_breadcrumb_folder_header_verification(self):
         """Late-2026 header: Back / Folders / <name> / Share, no Rename, no sidebar link."""
