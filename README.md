@@ -1,3 +1,25 @@
+> **停用说明：这个走 Safari 和系统辅助功能的老办法已经停用，不再继续维护。**
+>
+> **以前做 Midjourney 自动化，必须抢占你正在用的 Safari 或日常浏览器，还要反复授辅助功能和自动化权限，弹窗或者切窗口经常会把它打断。**
+>
+> **现在我把整个流程换成了后台跑 ego lite 的新办法。**
+>
+> 新方案已经放进开源仓库 [huangserva/servasyy_skills](https://github.com/huangserva/servasyy_skills) 的 `illustration-generator` 目录里。
+>
+> 它会在后台单独开一个任务空间操作你自己的 Midjourney 目录，不会碰你的 Safari 和日常 Chrome，也不需要再配 macOS 辅助功能权限。
+>
+> **怎么迁过去：**
+>
+> 1，拉取 [huangserva/servasyy_skills](https://github.com/huangserva/servasyy_skills) 里的 `illustration-generator`。
+>
+> 2，在 `illustration-generator` 目录下复制 `config.example.json` 为 `config.json`，填上你自己的 ego lite 资料 ID 和 Midjourney 目录链接。
+>
+> 3，照着里面的 `SKILL.md` 三步装好，就可以直接用新流程出无字底图和全平台封面。如果手头已经有无字底图，不接 Midjourney 也可以直接跑排字和检查。
+>
+> 本仓库只保留作历史存档，不再新增功能，也不会继续适配 Midjourney 网页改版。
+
+---
+
 # mj-serva-mcp
 
 [English Documentation](./README.en.md)
